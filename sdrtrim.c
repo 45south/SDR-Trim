@@ -100,6 +100,7 @@
 #define WM_BATCHDONE    (WM_USER + 5)  /* batch run finished */
 #define WM_CONFIRM_OW   (WM_USER + 6)  /* wp=0 lp=heap wchar_t* path; returns IDYES/IDNO */
 #define WM_SETOUTLABEL  (WM_USER + 7)  /* lp=heap wchar_t* output path */
+#define WM_ERRMSG       (WM_USER + 8)  /* lp=heap wchar_t* message; shown as error dialog */
 
 /* ================================================================== */
 /*  Processing engine shim — bridges sdrtrim core to GUI              */
@@ -1173,25 +1174,31 @@ static void finalise_wav(FILE *fp,int use_rf64,
 /* ------------------------------------------------------------------ */
 /*  Progress bar                                                       */
 /* ------------------------------------------------------------------ */
-static time_t _prog_start = 0;
+static time_t  _prog_start   = 0;
+static uint64_t _prog_offset = 0;  /* frames already done before current part */
+static uint64_t _prog_total  = 0;  /* total frames across all parts (0 = use per-part total) */
 
 static void progress_print(const char *label __attribute__((unused)),uint64_t done,uint64_t total)
 {
+    /* If overall totals are set, use them for percent + ETA */
+    uint64_t g_done  = (_prog_total>0) ? _prog_offset+done  : done;
+    uint64_t g_total = (_prog_total>0) ? _prog_total        : total;
+
     /* Post percent to GUI */
-    int pct=(total>0)?(int)((double)done/(double)total*100.0):0;
+    int pct=(g_total>0)?(int)((double)g_done/(double)g_total*100.0):0;
     if(pct>100)pct=100;
     PostMessageW(g_proc_hwnd,WM_UPDATEPROG,(WPARAM)pct,0);
-    /* ETA calculation */
-    if(done==0) _prog_start=time(NULL);
+    /* ETA calculation — start timer once at the very beginning */
+    if(_prog_offset==0&&done==0) _prog_start=time(NULL);
     char eta[24]="ETA --:--:--";
-    if(done>0&&done<total&&_prog_start>0){
+    if(g_done>0&&g_done<g_total&&_prog_start>0){
         time_t el=time(NULL)-_prog_start;
         if(el>0){
-            long rem=(long)(((double)(total-done)/(double)done)*(double)el+0.5);
+            long rem=(long)(((double)(g_total-g_done)/(double)g_done)*(double)el+0.5);
             snprintf(eta,sizeof(eta),"ETA %02d:%02d:%02d",
                      (int)(rem/3600),(int)((rem%3600)/60),(int)(rem%60));
         }
-    } else if(done>=total&&_prog_start>0){
+    } else if(g_done>=g_total&&_prog_start>0){
         time_t el=time(NULL)-_prog_start;
         snprintf(eta,sizeof(eta),"Done %02d:%02d:%02d",
                  (int)(el/3600),(int)((el%3600)/60),(int)(el%60));
@@ -1252,7 +1259,7 @@ static double *design_fir(double cutoff_norm,double trans_norm,
 /*    • Running phase rotation (no cos/sin per sample)                  */
 /* ------------------------------------------------------------------ */
 #define COPY_BUF_FRAMES 65536
-#define CLIP16(x) ((int16_t)((x)>32767?32767:((x)<-32768?-32768:(int16_t)((x)+0.5))))
+#define CLIP16(x) ((int16_t)((x)>32767?32767:((x)<-32768?-32768:(int16_t)lround(x))))
 
 static volatile BOOL g_cancel;  /* forward declaration — defined in GUI globals */
 static volatile BOOL g_pause;   /* forward declaration — defined in GUI globals */
@@ -1377,248 +1384,11 @@ static int write_samples_bps(FILE *fp, const int16_t *buf, size_t n_samps, int b
     return 0;
 }
 
-static int copy_ddc(SeqReader *sr, FILE *fout,
-    uint64_t warmup_frames, uint64_t in_frames,
-    int in_ch, int out_ch, int out_bps,
-    const double *h, int n_taps, int D,
-    double delta_phi, OutputChan ochan,
-    const char *label, int target_fs, int intermediate_fs)
-{
-    /* target_fs: desired output sample rate
-     * intermediate_fs: rec.sample_rate/D (integer decimated rate)
-     * When they differ, resample intermediate->target after decimation */
-    int do_post_resamp = (target_fs > 0 && intermediate_fs > 0 &&
-                          target_fs != intermediate_fs);
-    /* Polyphase resampler state for post-DDC resampling */
-    double resamp_acc = 0.0;  /* fractional sample position */
-    double resamp_ratio = do_post_resamp ?
-        (double)intermediate_fs / (double)target_fs : 1.0;
-    /* prev/curr sample buffers for linear interpolation */
-    float prev_I=0, prev_Q=0, prev_IB=0, prev_QB=0;
-    float curr_I=0, curr_Q=0, curr_IB=0, curr_QB=0;
-    BOOL have_prev = FALSE;
-    int do_b = (out_ch==4 || ochan==OUT_CH2);
-
-    /* Convert prototype FIR to float for speed */
-    float *hf = (float*)malloc(n_taps * sizeof(float));
-    if(!hf){ proc_perror("malloc hf"); return -1; }
-    for(int k=0; k<n_taps; k++) hf[k]=(float)h[k];
-
-    /* Circular delay lines length n_taps — eliminates memmove per sample */
-    float *dly_aI = (float*)calloc(n_taps, sizeof(float));
-    float *dly_aQ = (float*)calloc(n_taps, sizeof(float));
-    float *dly_bI = (float*)calloc(n_taps, sizeof(float));
-    float *dly_bQ = (float*)calloc(n_taps, sizeof(float));
-    int16_t *ibuf  = (int16_t*)malloc(COPY_BUF_FRAMES*(size_t)in_ch*2);
-    int16_t *obuf  = (int16_t*)malloc(((size_t)COPY_BUF_FRAMES/D+4)*(size_t)out_ch*2);
-    if(!dly_aI||!dly_aQ||!dly_bI||!dly_bQ||!ibuf||!obuf){
-        proc_perror("malloc ddc");
-        free(hf);free(dly_aI);free(dly_aQ);free(dly_bI);free(dly_bQ);
-        free(ibuf);free(obuf); return -1;
-    }
-
-    /* Running phase rotation: dc+j*ds = e^{j*phi}, step by delta_phi each sample */
-    double dc=1.0, ds=0.0;
-    double dc_step=cos(delta_phi), ds_step=sin(delta_phi);
-    int head=0, phase=0;
-
-    /* ── Warmup: pre-fill delay line without writing output ──
-     * Read warmup_frames of input that precede the trim start.
-     * This populates the FIR delay line so the first output sample
-     * is computed from real data, eliminating startup corruption. */
-    uint64_t warmup_left = warmup_frames;
-    while(warmup_left > 0){
-        if(g_cancel) break;
-        wait_if_paused();
-        if(g_cancel) break;
-        uint64_t batch=(warmup_left>(uint64_t)COPY_BUF_FRAMES)?
-                        (uint64_t)COPY_BUF_FRAMES:warmup_left;
-        size_t gf=seq_read_frames(sr,ibuf,batch);
-        if(gf==0) break;
-        for(int i=0;i<(int)gf;i++){
-            float IA=(float)ibuf[i*in_ch+0], QA=(float)ibuf[i*in_ch+1];
-            if(++head>=n_taps) head=0;
-            dly_aI[head]=(float)(IA*dc-QA*ds);
-            dly_aQ[head]=(float)(IA*ds+QA*dc);
-            if(do_b){
-                float IB=(float)ibuf[i*in_ch+2], QB=(float)ibuf[i*in_ch+3];
-                dly_bI[head]=(float)(IB*dc-QB*ds);
-                dly_bQ[head]=(float)(IB*ds+QB*dc);
-            }
-            double dc2=dc*dc_step-ds*ds_step;
-            double ds2=dc*ds_step+ds*dc_step;
-            dc=dc2; ds=ds2;
-            if((i&4095)==0){double inv=1.0/sqrt(dc*dc+ds*ds);dc*=inv;ds*=inv;}
-            if(++phase>=D) phase=0;
-        }
-        warmup_left-=(uint64_t)gf;
-    }
-    uint64_t left=in_frames, done=0;
-    progress_print(label, 0, in_frames);
-
-    while(left > 0){
-        if(g_cancel) break;
-        wait_if_paused();
-        if(g_cancel) break;
-        uint64_t batch=(left>(uint64_t)COPY_BUF_FRAMES)?
-                        (uint64_t)COPY_BUF_FRAMES:left;
-        size_t gf=seq_read_frames(sr,ibuf,batch);
-        if(gf==0){ proc_log("\nWarning: source ended early.\n"); break; }
-        int n_out=0;
-
-        for(int i=0; i<(int)gf; i++){
-            /* Frequency-shift and push into circular delay line */
-            float IA=(float)ibuf[i*in_ch+0], QA=(float)ibuf[i*in_ch+1];
-            if(++head >= n_taps) head=0;
-            dly_aI[head]=(float)(IA*dc - QA*ds);
-            dly_aQ[head]=(float)(IA*ds + QA*dc);
-            if(do_b){
-                float IB=(float)ibuf[i*in_ch+2], QB=(float)ibuf[i*in_ch+3];
-                dly_bI[head]=(float)(IB*dc - QB*ds);
-                dly_bQ[head]=(float)(IB*ds + QB*dc);
-            }
-
-            /* Advance running phase rotation */
-            double dc2=dc*dc_step - ds*ds_step;
-            double ds2=dc*ds_step + ds*dc_step;
-            dc=dc2; ds=ds2;
-            /* Renormalise every 4096 samples to prevent drift */
-            if((i&4095)==0){
-                double inv=1.0/sqrt(dc*dc+ds*ds);
-                dc*=inv; ds*=inv;
-            }
-
-            /* Decimate: compute full FIR output every D input samples */
-            if(phase==0){
-                /* Apply all n_taps coefficients using circular buffer */
-                float oIA=0, oQA=0;
-                int p=head;
-                for(int k=0; k<n_taps; k++){
-                    oIA+=hf[k]*dly_aI[p];
-                    oQA+=hf[k]*dly_aQ[p];
-                    if(--p<0) p=n_taps-1;
-                }
-                if(out_ch==4){
-                    float oIB=0,oQB=0; p=head;
-                    for(int k=0;k<n_taps;k++){
-                        oIB+=hf[k]*dly_bI[p]; oQB+=hf[k]*dly_bQ[p];
-                        if(--p<0)p=n_taps-1;
-                    }
-                    obuf[n_out*4+0]=CLIP16(oIA); obuf[n_out*4+1]=CLIP16(oQA);
-                    obuf[n_out*4+2]=CLIP16(oIB); obuf[n_out*4+3]=CLIP16(oQB);
-                } else if(ochan==OUT_CH2){
-                    float oIB=0,oQB=0; p=head;
-                    for(int k=0;k<n_taps;k++){
-                        oIB+=hf[k]*dly_bI[p]; oQB+=hf[k]*dly_bQ[p];
-                        if(--p<0)p=n_taps-1;
-                    }
-                    obuf[n_out*2+0]=CLIP16(oIB); obuf[n_out*2+1]=CLIP16(oQB);
-                } else {
-                    obuf[n_out*2+0]=CLIP16(oIA); obuf[n_out*2+1]=CLIP16(oQA);
-                }
-                n_out++;
-            }
-            if(++phase >= D) phase=0;
-        }
-
-        if(n_out>0){
-            if(!do_post_resamp){
-                size_t samps=(size_t)n_out*(size_t)out_ch;
-                if(write_samples_bps(fout,obuf,samps,out_bps)!=0){
-                    proc_perror("\nfwrite");
-                    free(hf);free(dly_aI);free(dly_aQ);free(dly_bI);free(dly_bQ);
-                    free(ibuf);free(obuf); return -1;
-                }
-            } else {
-                /* Resample obuf from intermediate_fs to target_fs using
-                 * linear interpolation between consecutive decimated samples */
-                for(int oi=0; oi<n_out; oi++){
-                    /* shift prev<-curr<-obuf[oi] */
-                    prev_I=curr_I; prev_Q=curr_Q;
-                    prev_IB=curr_IB; prev_QB=curr_QB;
-                    if(out_ch==4){
-                        curr_I =(float)obuf[oi*4+0]; curr_Q =(float)obuf[oi*4+1];
-                        curr_IB=(float)obuf[oi*4+2]; curr_QB=(float)obuf[oi*4+3];
-                    } else {
-                        curr_I=(float)obuf[oi*2+0]; curr_Q=(float)obuf[oi*2+1];
-                    }
-                    if(!have_prev){ have_prev=TRUE; continue; }
-                    /* Output all target samples that fall in [prev,curr) interval */
-                    while(resamp_acc < 1.0){
-                        float t=(float)resamp_acc;
-                        int16_t ws[4];
-                        ws[0]=CLIP16(prev_I+(curr_I-prev_I)*t);
-                        ws[1]=CLIP16(prev_Q+(curr_Q-prev_Q)*t);
-                        if(out_ch==4){
-                            ws[2]=CLIP16(prev_IB+(curr_IB-prev_IB)*t);
-                            ws[3]=CLIP16(prev_QB+(curr_QB-prev_QB)*t);
-                        }
-                        size_t wch=(size_t)out_ch;
-                        if(write_samples_bps(fout,ws,wch,out_bps)!=0){
-                            proc_perror("\nfwrite");
-                            free(hf);free(dly_aI);free(dly_aQ);free(dly_bI);free(dly_bQ);
-                            free(ibuf);free(obuf); return -1;
-                        }
-                        resamp_acc += resamp_ratio;
-                    }
-                    resamp_acc -= 1.0;
-                }
-            }
-        }
-        done+=gf; left-=gf;
-        progress_print(label,done,in_frames);
-    }
-    free(hf);free(dly_aI);free(dly_aQ);free(dly_bI);free(dly_bQ);
-    free(ibuf);free(obuf);
-    progress_done();
-    return g_cancel ? 2 : 0;
-}
-
-/* ------------------------------------------------------------------ */
-/*  Streaming copy (no DDC, no resampling)                             */
-/* ------------------------------------------------------------------ */
-static int copy_passthrough(SeqReader *sr, FILE *fout,
-    uint64_t total_frames, int in_ch, int out_ch, int out_bps,
-    int src_idx, /* 0=chA IQ, 2=chB IQ, -1=all channels */
-    const char *label)
-{
-    int16_t *ibuf=(int16_t*)malloc(COPY_BUF_FRAMES*(size_t)in_ch*2);
-    int16_t *obuf=(int16_t*)malloc(COPY_BUF_FRAMES*(size_t)out_ch*2);
-    if(!ibuf||!obuf){ proc_perror("malloc"); free(ibuf);free(obuf); return -1; }
-
-    uint64_t left=total_frames, done=0;
-    progress_print(label,0,total_frames);
-    while(left>0){
-        if(g_cancel) break;
-        wait_if_paused();
-        if(g_cancel) break;
-        uint64_t batch=(left>(uint64_t)COPY_BUF_FRAMES)?(uint64_t)COPY_BUF_FRAMES:left;
-        size_t gf=seq_read_frames(sr,ibuf,batch);
-        if(gf==0){ proc_log("\nWarning: source ended early.\n"); break; }
-        if(src_idx<0){
-            if(write_samples_bps(fout,ibuf,gf*(size_t)in_ch,out_bps)!=0){
-                proc_perror("\nfwrite"); free(ibuf);free(obuf); return -1; }
-        } else {
-            for(size_t f=0;f<gf;f++){
-                obuf[f*2+0]=ibuf[f*in_ch+src_idx];
-                obuf[f*2+1]=ibuf[f*in_ch+src_idx+1];
-            }
-            if(write_samples_bps(fout,obuf,gf*2,out_bps)!=0){
-                proc_perror("\nfwrite"); free(ibuf);free(obuf); return -1; }
-        }
-        done+=(uint64_t)gf; left-=(uint64_t)gf;
-        progress_print(label,done,total_frames);
-    }
-    free(ibuf);free(obuf);
-    progress_done();
-    return g_cancel ? 2 : 0;
-}
-
 /* ================================================================== */
 /*  Polyphase Rational Resampler                                       */
 /* ================================================================== */
 
-typedef struct {
+typedef struct Resampler {
     int      P;              /* upsample factor   */
     int      Q;              /* downsample factor */
     int      tps;            /* taps per subfilter */
@@ -1719,7 +1489,7 @@ static int resamp_process_block(Resampler *rs,
             oQ += h[t] * rs->dly_Q[dp];
             if(--dp < 0) dp = tps-1;
         }
-        int vi=(int)(oI+0.5f), vq=(int)(oQ+0.5f);
+        int vi=(int)lroundf(oI), vq=(int)lroundf(oQ);
         if(vi >  32767) vi =  32767; else if(vi < -32768) vi = -32768;
         if(vq >  32767) vq =  32767; else if(vq < -32768) vq = -32768;
         out[out_count*2+0] = (int16_t)vi;
@@ -1799,6 +1569,260 @@ static int copy_resample(SeqReader *sr, FILE *fout,
         progress_print(label,done,in_frames);
     }
     free(ibuf);free(mono);free(obuf);resamp_free(rs);
+    progress_done();
+    return g_cancel ? 2 : 0;
+}
+
+
+static int copy_ddc(SeqReader *sr, FILE *fout,
+    uint64_t warmup_frames, uint64_t in_frames,
+    int in_ch, int out_ch, int out_bps,
+    const double *h, int n_taps, int D,
+    double delta_phi, OutputChan ochan,
+    const char *label, int target_fs, int intermediate_fs)
+{
+    /* target_fs: desired output sample rate
+     * intermediate_fs: rec.sample_rate/D (integer decimated rate)
+     * When they differ, resample intermediate->target after decimation */
+    int do_post_resamp = (target_fs > 0 && intermediate_fs > 0 &&
+                          target_fs != intermediate_fs);
+    int do_b = (out_ch==4 || ochan==OUT_CH2);
+
+    /* Convert prototype FIR to float for speed */
+    float *hf = (float*)malloc(n_taps * sizeof(float));
+    if(!hf){ proc_perror("malloc hf"); return -1; }
+    for(int k=0; k<n_taps; k++) hf[k]=(float)h[k];
+
+    /* Circular delay lines length n_taps — eliminates memmove per sample */
+    float *dly_aI = (float*)calloc(n_taps, sizeof(float));
+    float *dly_aQ = (float*)calloc(n_taps, sizeof(float));
+    float *dly_bI = (float*)calloc(n_taps, sizeof(float));
+    float *dly_bQ = (float*)calloc(n_taps, sizeof(float));
+    int16_t *ibuf  = (int16_t*)malloc(COPY_BUF_FRAMES*(size_t)in_ch*2);
+    int16_t *obuf  = (int16_t*)malloc(((size_t)COPY_BUF_FRAMES/D+4)*(size_t)out_ch*2);
+    if(!dly_aI||!dly_aQ||!dly_bI||!dly_bQ||!ibuf||!obuf){
+        proc_perror("malloc ddc");
+        free(hf);free(dly_aI);free(dly_aQ);free(dly_bI);free(dly_bQ);
+        free(ibuf);free(obuf); return -1;
+    }
+
+    /* Polyphase resampler for post-DDC resampling (alias-free) */
+    Resampler *poly_rs = NULL;
+    int16_t   *rbuf    = NULL;
+    if(do_post_resamp){
+        poly_rs = resamp_create(intermediate_fs, target_fs, 80.0f);
+        if(!poly_rs){ proc_perror("resamp_create");
+            free(hf);free(dly_aI);free(dly_aQ);free(dly_bI);free(dly_bQ);
+            free(ibuf);free(obuf); return -1; }
+        int rbuf_max = (int)((uint64_t)(COPY_BUF_FRAMES/D + 4)
+                     * (uint64_t)poly_rs->P / (uint64_t)poly_rs->Q + poly_rs->P + 8);
+        rbuf = (int16_t*)malloc((size_t)rbuf_max * (size_t)out_ch * 2);
+        if(!rbuf){ proc_perror("malloc rbuf"); resamp_free(poly_rs);
+            free(hf);free(dly_aI);free(dly_aQ);free(dly_bI);free(dly_bQ);
+            free(ibuf);free(obuf); return -1; }
+    }
+
+    /* Running phase rotation: dc+j*ds = e^{j*phi}, step by delta_phi each sample */
+    double dc=1.0, ds=0.0;
+    double dc_step=cos(delta_phi), ds_step=sin(delta_phi);
+    int head=0, phase=0;
+
+    /* When no pre-roll warmup is available (trim starts at frame 0),
+     * suppress the first n_taps output samples which are computed
+     * partly from the zero-initialised delay line. */
+    int skip_out = (warmup_frames == 0) ? (n_taps + D - 1) / D : 0;
+
+    /* DC blocker on raw input I/Q — removes ADC bias that maps to a
+     * spike at exactly 0 Hz in every DDC output.
+     * y[n] = x[n] - x[n-1] + alpha*y[n-1]  (single-pole IIR highpass)
+     * alpha=0.9999 gives -3dB at ~8 Hz at 1.25 MHz sample rate — well
+     * below any MW broadcast signal, so no audible effect on content. */
+    const double dc_alpha = 0.9999;
+    double dcb_xIA=0,dcb_yIA=0, dcb_xQA=0,dcb_yQA=0;
+    double dcb_xIB=0,dcb_yIB=0, dcb_xQB=0,dcb_yQB=0;
+
+    /* ── Warmup: pre-fill delay line without writing output ──
+     * Read warmup_frames of input that precede the trim start.
+     * This populates the FIR delay line so the first output sample
+     * is computed from real data, eliminating startup corruption. */
+    uint64_t warmup_left = warmup_frames;
+    while(warmup_left > 0){
+        if(g_cancel) break;
+        wait_if_paused();
+        if(g_cancel) break;
+        uint64_t batch=(warmup_left>(uint64_t)COPY_BUF_FRAMES)?
+                        (uint64_t)COPY_BUF_FRAMES:warmup_left;
+        size_t gf=seq_read_frames(sr,ibuf,batch);
+        if(gf==0) break;
+        for(int i=0;i<(int)gf;i++){
+            double xIA=ibuf[i*in_ch+0], xQA=ibuf[i*in_ch+1];
+            double IA=xIA-dcb_xIA+dc_alpha*dcb_yIA; dcb_xIA=xIA; dcb_yIA=IA;
+            double QA=xQA-dcb_xQA+dc_alpha*dcb_yQA; dcb_xQA=xQA; dcb_yQA=QA;
+            if(++head>=n_taps) head=0;
+            dly_aI[head]=(float)(IA*dc-QA*ds);
+            dly_aQ[head]=(float)(IA*ds+QA*dc);
+            if(do_b){
+                double xIB=ibuf[i*in_ch+2], xQB=ibuf[i*in_ch+3];
+                double IB=xIB-dcb_xIB+dc_alpha*dcb_yIB; dcb_xIB=xIB; dcb_yIB=IB;
+                double QB=xQB-dcb_xQB+dc_alpha*dcb_yQB; dcb_xQB=xQB; dcb_yQB=QB;
+                dly_bI[head]=(float)(IB*dc-QB*ds);
+                dly_bQ[head]=(float)(IB*ds+QB*dc);
+            }
+            double dc2=dc*dc_step-ds*ds_step;
+            double ds2=dc*ds_step+ds*dc_step;
+            dc=dc2; ds=ds2;
+            if((i&4095)==0){double inv=1.0/sqrt(dc*dc+ds*ds);dc*=inv;ds*=inv;}
+            if(++phase>=D) phase=0;
+        }
+        warmup_left-=(uint64_t)gf;
+    }
+    uint64_t left=in_frames, done=0;
+    progress_print(label, 0, in_frames);
+
+    while(left > 0){
+        if(g_cancel) break;
+        wait_if_paused();
+        if(g_cancel) break;
+        uint64_t batch=(left>(uint64_t)COPY_BUF_FRAMES)?
+                        (uint64_t)COPY_BUF_FRAMES:left;
+        size_t gf=seq_read_frames(sr,ibuf,batch);
+        if(gf==0){ proc_log("\nWarning: source ended early.\n"); break; }
+        int n_out=0;
+
+        for(int i=0; i<(int)gf; i++){
+            /* DC blocker then frequency-shift into delay line */
+            double xIA=ibuf[i*in_ch+0], xQA=ibuf[i*in_ch+1];
+            double IA=xIA-dcb_xIA+dc_alpha*dcb_yIA; dcb_xIA=xIA; dcb_yIA=IA;
+            double QA=xQA-dcb_xQA+dc_alpha*dcb_yQA; dcb_xQA=xQA; dcb_yQA=QA;
+            if(++head >= n_taps) head=0;
+            dly_aI[head]=(float)(IA*dc - QA*ds);
+            dly_aQ[head]=(float)(IA*ds + QA*dc);
+            if(do_b){
+                double xIB=ibuf[i*in_ch+2], xQB=ibuf[i*in_ch+3];
+                double IB=xIB-dcb_xIB+dc_alpha*dcb_yIB; dcb_xIB=xIB; dcb_yIB=IB;
+                double QB=xQB-dcb_xQB+dc_alpha*dcb_yQB; dcb_xQB=xQB; dcb_yQB=QB;
+                dly_bI[head]=(float)(IB*dc - QB*ds);
+                dly_bQ[head]=(float)(IB*ds + QB*dc);
+            }
+
+            /* Advance running phase rotation */
+            double dc2=dc*dc_step - ds*ds_step;
+            double ds2=dc*ds_step + ds*dc_step;
+            dc=dc2; ds=ds2;
+            /* Renormalise every 4096 samples to prevent drift */
+            if((i&4095)==0){
+                double inv=1.0/sqrt(dc*dc+ds*ds);
+                dc*=inv; ds*=inv;
+            }
+
+            /* Decimate: compute full FIR output every D input samples */
+            if(phase==0){
+                if(skip_out > 0){
+                    /* Discard startup samples computed from zeroed delay line */
+                    skip_out--;
+                } else {
+                    /* Apply all n_taps coefficients using circular buffer */
+                    double oIA=0, oQA=0;
+                    int p=head;
+                    for(int k=0; k<n_taps; k++){
+                        oIA+=hf[k]*dly_aI[p];
+                        oQA+=hf[k]*dly_aQ[p];
+                        if(--p<0) p=n_taps-1;
+                    }
+                    if(out_ch==4){
+                        double oIB=0,oQB=0; p=head;
+                        for(int k=0;k<n_taps;k++){
+                            oIB+=hf[k]*dly_bI[p]; oQB+=hf[k]*dly_bQ[p];
+                            if(--p<0)p=n_taps-1;
+                        }
+                        obuf[n_out*4+0]=CLIP16(oIA); obuf[n_out*4+1]=CLIP16(oQA);
+                        obuf[n_out*4+2]=CLIP16(oIB); obuf[n_out*4+3]=CLIP16(oQB);
+                    } else if(ochan==OUT_CH2){
+                        double oIB=0,oQB=0; p=head;
+                        for(int k=0;k<n_taps;k++){
+                            oIB+=hf[k]*dly_bI[p]; oQB+=hf[k]*dly_bQ[p];
+                            if(--p<0)p=n_taps-1;
+                        }
+                        obuf[n_out*2+0]=CLIP16(oIB); obuf[n_out*2+1]=CLIP16(oQB);
+                    } else {
+                        obuf[n_out*2+0]=CLIP16(oIA); obuf[n_out*2+1]=CLIP16(oQA);
+                    }
+                    n_out++;
+                }
+            }
+            if(++phase >= D) phase=0;
+        }
+
+        if(n_out>0){
+            if(!do_post_resamp){
+                size_t samps=(size_t)n_out*(size_t)out_ch;
+                if(write_samples_bps(fout,obuf,samps,out_bps)!=0){
+                    proc_perror("\nfwrite");
+                    free(hf);free(dly_aI);free(dly_aQ);free(dly_bI);free(dly_bQ);
+                    free(ibuf);free(obuf); return -1;
+                }
+            } else {
+                /* Polyphase resampler: obuf holds n_out 2-ch int16 frames
+                 * at intermediate_fs; rbuf receives output at target_fs. */
+                int rbuf_max = n_out * poly_rs->P / poly_rs->Q + poly_rs->P + 4;
+                int r_out = resamp_process_block(poly_rs, obuf, n_out, rbuf, rbuf_max);
+                if(r_out > 0){
+                    size_t samps=(size_t)r_out*(size_t)out_ch;
+                    if(write_samples_bps(fout,rbuf,samps,out_bps)!=0){
+                        proc_perror("\nfwrite");
+                        resamp_free(poly_rs); free(rbuf);
+                        free(hf);free(dly_aI);free(dly_aQ);free(dly_bI);free(dly_bQ);
+                        free(ibuf);free(obuf); return -1;
+                    }
+                }
+            }
+        }
+        done+=gf; left-=gf;
+        progress_print(label,done,in_frames);
+    }
+    resamp_free(poly_rs); free(rbuf);
+    free(hf);free(dly_aI);free(dly_aQ);free(dly_bI);free(dly_bQ);
+    free(ibuf);free(obuf);
+    progress_done();
+    return g_cancel ? 2 : 0;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Streaming copy (no DDC, no resampling)                             */
+/* ------------------------------------------------------------------ */
+static int copy_passthrough(SeqReader *sr, FILE *fout,
+    uint64_t total_frames, int in_ch, int out_ch, int out_bps,
+    int src_idx, /* 0=chA IQ, 2=chB IQ, -1=all channels */
+    const char *label)
+{
+    int16_t *ibuf=(int16_t*)malloc(COPY_BUF_FRAMES*(size_t)in_ch*2);
+    int16_t *obuf=(int16_t*)malloc(COPY_BUF_FRAMES*(size_t)out_ch*2);
+    if(!ibuf||!obuf){ proc_perror("malloc"); free(ibuf);free(obuf); return -1; }
+
+    uint64_t left=total_frames, done=0;
+    progress_print(label,0,total_frames);
+    while(left>0){
+        if(g_cancel) break;
+        wait_if_paused();
+        if(g_cancel) break;
+        uint64_t batch=(left>(uint64_t)COPY_BUF_FRAMES)?(uint64_t)COPY_BUF_FRAMES:left;
+        size_t gf=seq_read_frames(sr,ibuf,batch);
+        if(gf==0){ proc_log("\nWarning: source ended early.\n"); break; }
+        if(src_idx<0){
+            if(write_samples_bps(fout,ibuf,gf*(size_t)in_ch,out_bps)!=0){
+                proc_perror("\nfwrite"); free(ibuf);free(obuf); return -1; }
+        } else {
+            for(size_t f=0;f<gf;f++){
+                obuf[f*2+0]=ibuf[f*in_ch+src_idx];
+                obuf[f*2+1]=ibuf[f*in_ch+src_idx+1];
+            }
+            if(write_samples_bps(fout,obuf,gf*2,out_bps)!=0){
+                proc_perror("\nfwrite"); free(ibuf);free(obuf); return -1; }
+        }
+        done+=(uint64_t)gf; left-=(uint64_t)gf;
+        progress_print(label,done,total_frames);
+    }
+    free(ibuf);free(obuf);
     progress_done();
     return g_cancel ? 2 : 0;
 }
@@ -2097,9 +2121,22 @@ static int sdr_process_args(int argc, char *argv[])
         int target_fs = ddc_bw_khz;
         ddc_cf_hz = ddc_freq_khz;
 
-        /* Decimation: largest D such that rec.sample_rate/D >= target_fs.
-         * Post-DDC resampler in copy_ddc handles fractional remainder. */
-        ddc_D = rec.sample_rate / target_fs;
+        /* Decimation: choose D to minimise the P/Q ratio of the post-DDC
+         * resampler (intermediate_fs -> target_fs).  We try every integer
+         * D from 1 upward while intermediate_fs >= target_fs and keep the
+         * D that gives the smallest max(P,Q) after GCD reduction. */
+        {
+            int best_D = 1, best_pq = INT_MAX;
+            for(int d = 1; d * target_fs <= rec.sample_rate; d++){
+                int inter = rec.sample_rate / d;
+                /* GCD(inter, target_fs) */
+                int a=inter, b=target_fs;
+                while(b){int t=b;b=a%b;a=t;}
+                int pq = (inter/a > target_fs/a) ? inter/a : target_fs/a;
+                if(pq < best_pq){ best_pq=pq; best_D=d; }
+            }
+            ddc_D = best_D;
+        }
         if(ddc_D < 1) ddc_D = 1;
         int ddc_intermediate = rec.sample_rate / ddc_D;
         fs_out = target_fs; /* exact output rate - resampler hits this */
@@ -2109,9 +2146,12 @@ static int sdr_process_args(int argc, char *argv[])
         fir_h=design_fir(cutoff_norm, cutoff_norm*0.15, 80.0, &n_taps);
         if(!fir_h){ proc_perror("malloc FIR"); fclose(fin); return 1; }
 
-        delta_phi=2.0*M_PI*(double)(rec.centre_freq_hz-ddc_cf_hz)/(double)rec.sample_rate;
+        delta_phi=2.0*M_PI*(double)(rec.centre_freq_hz-ddc_freq_khz)/(double)rec.sample_rate;
 
         proc_log("DDC centre  : %.3f kHz\n", ddc_cf_hz/1000.0);
+        proc_log("File CF     : %.3f kHz\n", rec.centre_freq_hz/1000.0);
+        proc_log("delta_phi   : %.6f rad/sample (%.3f kHz shift)\n",
+                 delta_phi, delta_phi/(2.0*M_PI)*rec.sample_rate/1000.0);
         proc_log("DDC BW      : %.3f kHz\n", target_fs/1000.0);
         if(ddc_intermediate != target_fs)
             proc_log("Decimation  : /%d -> %d Hz, resample -> %d Hz\n",
@@ -2336,6 +2376,17 @@ static int sdr_process_args(int argc, char *argv[])
     FILE *fout=fopen(outpath,"wb");
     if(!fout){
         proc_log("Error creating '%s': %s\n",outpath,strerror(errno));
+        /* Show a visible error dialog — fopen can silently fail when the
+         * output file is locked by another application (e.g. SDR#). */
+        wchar_t *wmsg=(wchar_t*)malloc(640*sizeof(wchar_t));
+        if(wmsg){
+            _snwprintf(wmsg,640,
+                L"Cannot create output file:\n\n%S\n\n%S\n\n"
+                L"The file may be open in another application (e.g. SDR#).\n"
+                L"Close it there and try again.",
+                outpath, strerror(errno));
+            SendMessageW(g_proc_hwnd,WM_ERRMSG,0,(LPARAM)wmsg);
+        }
         free(fir_h); seq_close(&sr); return 1; }
 
     /* ── Write output header ── */
@@ -2487,18 +2538,25 @@ static int sdr_process_args(int argc, char *argv[])
         seq_close(&sr); fclose(fout); free(fir_h);
     } else {
         /* ── Split output: write multiple files ── */
+        /* Set overall progress totals so ETA spans all parts */
+        _prog_offset = 0;
+        _prog_total  = in_frames;
+        _prog_start  = 0; /* will be set on first progress_print call */
         uint64_t frames_left = in_frames;
         uint64_t frames_done = 0;
         int part = 1;
-        uint64_t out_sr = need_resamp?(uint64_t)resamp_target:(uint64_t)rec.sample_rate;
+        uint64_t out_sr = do_ddc?(uint64_t)fs_out:need_resamp?(uint64_t)resamp_target:(uint64_t)rec.sample_rate;
         int64_t part_epoch = (int64_t)utc_to_unix(out_year,out_month,out_day,
                                                     trim_sh,trim_sm,trim_ss);
 
+        uint64_t part_warmup = warmup_frames; /* only used for first part */
         while(frames_left > 0 && rc==0){
             uint64_t part_in_frames  = frames_left < split_max_frames
                                        ? frames_left : split_max_frames;
-            /* Output frames for this part (resamp if needed) */
-            uint64_t part_out_frames = need_resamp
+            /* Output frames for this part */
+            uint64_t part_out_frames = do_ddc
+                ? (uint64_t)((double)part_in_frames*(double)fs_out/rec.sample_rate+0.5)
+                : need_resamp
                 ? (uint64_t)((double)part_in_frames*(double)resamp_target/rec.sample_rate+0.5)
                 : part_in_frames;
             uint64_t part_data_bytes = part_out_frames*(uint64_t)out_ch*(uint64_t)(out_bps/8);
@@ -2553,10 +2611,13 @@ static int sdr_process_args(int argc, char *argv[])
                 rc=-1; break;
             }
             proc_log("Writing part %d: %s\n",part,part_path);
+            { wchar_t *wp=(wchar_t*)malloc((strlen(part_path)+1)*sizeof(wchar_t));
+              if(wp){ MultiByteToWideChar(CP_UTF8,0,part_path,-1,wp,(int)(strlen(part_path)+1));
+                      PostMessageW(g_proc_hwnd,WM_SETOUTLABEL,0,(LPARAM)wp); } }
 
             /* Write header */
             int64_t part_ds32=0; int64_t part_ds64=0; int part_rf64=0;
-            uint32_t hdr_sr2=need_resamp?(uint32_t)resamp_target:(uint32_t)fs_out;
+            uint32_t hdr_sr2=do_ddc?(uint32_t)fs_out:need_resamp?(uint32_t)resamp_target:(uint32_t)rec.sample_rate;
             part_ds32=write_wav_header(fpart,out_fmt,part_data_bytes,
                 hdr_sr2,(uint16_t)out_ch,(uint16_t)out_bps,(int32_t)ddc_cf_hz,
                 py,pmo,pd,ph,pmin,ps,
@@ -2564,7 +2625,12 @@ static int sdr_process_args(int argc, char *argv[])
                 part_path,&part_rf64,&part_ds64);
 
             /* Write data */
-            if(need_resamp){
+            if(do_ddc){
+                rc=copy_ddc(&sr,fpart,part_warmup,part_in_frames,rec.num_channels,out_ch,out_bps,
+                            fir_h,n_taps,ddc_D,delta_phi,ochan,label,
+                            fs_out, rec.sample_rate/ddc_D);
+                part_warmup=0; /* warmup only on first part */
+            } else if(need_resamp){
                 rc=copy_resample(&sr,fpart,part_in_frames,rec.num_channels,out_ch,out_bps,
                                  rec.sample_rate,resamp_target,ochan,label);
             } else {
@@ -2576,9 +2642,11 @@ static int sdr_process_args(int argc, char *argv[])
 
             frames_done += part_in_frames;
             frames_left -= part_in_frames;
+            _prog_offset = frames_done;
             part_epoch  += (int64_t)(part_out_frames/out_sr);
             part++;
         }
+        _prog_total = 0; _prog_offset = 0; /* reset for next job */
         if(rc<0) goto write_error;
         seq_close(&sr); fclose(fout); free(fir_h);
         /* Remove the zero-byte placeholder file opened initially.
@@ -2648,6 +2716,9 @@ typedef struct {
 static HWND      g_hwnd;
 static HWND      g_hwnd_batch = NULL;  /* batch queue window */
 static HWND      g_hwnd_log   = NULL;  /* floating log window */
+static wchar_t  *g_log_buf    = NULL;  /* accumulated log text for late-open window */
+static size_t    g_log_buf_len= 0;     /* characters used in g_log_buf */
+static size_t    g_log_buf_cap= 0;     /* allocated capacity */
 static int       g_sample_rate = 0;  /* sample rate of currently loaded file */
 static int       g_fi_fmt      = -1; /* format of currently loaded file */
 static wchar_t   g_out_folder[MAX_PATH] = {0}; /* custom output folder, or empty for same as input */
@@ -2762,8 +2833,24 @@ static void restore_settings(void)
 /* ------------------------------------------------------------------ */
 /*  Log helpers                                                        */
 /* ------------------------------------------------------------------ */
+static void log_buf_append(const wchar_t *t)
+{
+    size_t add=wcslen(t);
+    if(g_log_buf_len+add+1 > g_log_buf_cap){
+        size_t newcap = g_log_buf_cap ? g_log_buf_cap*2 : 65536;
+        while(newcap < g_log_buf_len+add+1) newcap*=2;
+        wchar_t *nb=(wchar_t*)realloc(g_log_buf, newcap*sizeof(wchar_t));
+        if(!nb) return;
+        if(g_log_buf_cap==0 && nb) nb[0]=L'\0';
+        g_log_buf=nb; g_log_buf_cap=newcap;
+    }
+    memcpy(g_log_buf+g_log_buf_len, t, (add+1)*sizeof(wchar_t));
+    g_log_buf_len+=add;
+}
+
 static void log_append(const wchar_t *t)
 {
+    log_buf_append(t);
     HWND h=g_hwnd_log ? GetDlgItem(g_hwnd_log,ID_LOG_EDIT) : NULL;
     if(!h) return;
     /* Trim oldest quarter when within 64KB of the 2MB limit */
@@ -2782,7 +2869,11 @@ static void log_append(const wchar_t *t)
     int lines=(int)SendMessageW(h,EM_GETLINECOUNT,0,0);
     SendMessageW(h,EM_LINESCROLL,0,lines);
 }
-static void log_clear(void){ if(g_hwnd_log) SetWindowTextW(GetDlgItem(g_hwnd_log,ID_LOG_EDIT),L""); }
+static void log_clear(void){
+    g_log_buf_len=0;
+    if(g_log_buf) g_log_buf[0]=L'\0';
+    if(g_hwnd_log) SetWindowTextW(GetDlgItem(g_hwnd_log,ID_LOG_EDIT),L"");
+}
 
 /* ------------------------------------------------------------------ */
 /*  Output filename prediction — file probing                         */
@@ -4656,6 +4747,13 @@ static void show_log_window(void)
         SendMessageW(he,WM_SETFONT,(WPARAM)g_font_mono,FALSE);
         SendMessageW(he,EM_SETLIMITTEXT,2*1024*1024,0); /* 2 MB limit */
 
+        /* Populate with any log already accumulated during a running job */
+        if(g_log_buf && g_log_buf_len>0){
+            SetWindowTextW(he,g_log_buf);
+            int lines=(int)SendMessageW(he,EM_GETLINECOUNT,0,0);
+            SendMessageW(he,EM_LINESCROLL,0,lines);
+        }
+
         /* Clear button */
         HWND hc=CreateWindowExW(0,L"BUTTON",L"Clear Log",
             WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,
@@ -4779,7 +4877,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
             SetTextColor(di->hDC,CLR_HEADER_TEXT);
             if(g_font_title) SelectObject(di->hDC,g_font_title);
             RECT tr=di->rcItem; tr.left+=14;
-            DrawTextW(di->hDC,L"SDR Trim  v1.7.1",-1,&tr,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+            DrawTextW(di->hDC,L"SDR Trim  v1.7.2",-1,&tr,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
             /* Name on right — use normal font, slightly smaller */
             if(g_font) SelectObject(di->hDC,g_font);
             RECT nr=di->rcItem; nr.right-=14;
@@ -5204,6 +5302,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
             int ret=show_ow_dialog(hwnd,path);
             free(path);
             return ret;
+        }
+    case WM_ERRMSG:{
+            wchar_t *msg=(wchar_t*)lp;
+            MessageBoxW(hwnd, msg, L"SDR Trim — Error", MB_OK|MB_ICONERROR);
+            free(msg);
+            return 0;
         }
     case WM_BATCHDONE:
         g_running=FALSE; g_pause=FALSE; g_batch_run=FALSE; g_hprocess=NULL;
