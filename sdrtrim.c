@@ -3,7 +3,7 @@
  *
  * Build (MSYS2/MinGW64):
  *   gcc -Wall -O2 -o sdrtrim.exe sdrtrim.c sdrtrim.res \
- *       -lcomctl32 -lcomdlg32 -lshell32 -mwindows -municode
+ *       -lcomctl32 -lcomdlg32 -lshell32 -luxtheme -mwindows -municode
  *
  * Single executable — no external dependencies.
  * Settings saved to sdrtrim.ini in the same folder.
@@ -18,6 +18,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_WINNT 0x0601
 #include <windows.h>
+#include <uxtheme.h>
 #include <shlobj.h>
 #include <shellapi.h>
 #include <commdlg.h>
@@ -28,6 +29,11 @@
 #include <stdint.h>
 #include <wchar.h>
 #include <time.h>
+
+/* ------------------------------------------------------------------ */
+/*  Resource IDs                                                       */
+/* ------------------------------------------------------------------ */
+#define IDI_APPICON         201
 
 /* ------------------------------------------------------------------ */
 /*  Control IDs                                                        */
@@ -91,6 +97,9 @@
 #define ID_CHAN_GROUP       155
 #define ID_DDC_GROUP        156
 #define ID_OUTFMT_GROUP     157
+/* Section-header statics use IDs 152-157 — identified by this range */
+#define ID_SECTION_FIRST    152
+#define ID_SECTION_LAST     157
 
 /* Custom messages */
 #define WM_APPENDLOG    (WM_USER + 1)  /* wp=0 lp=heap wchar_t*; wp=1 done, lp=exitcode */
@@ -1063,6 +1072,7 @@ static int64_t write_wav_header(FILE *fp,
     /* Compute total header overhead:
        SDRuno:       RIFF(12) + fmt(8+16) + auxi(8+164) + data(8) = 216
        SDR Connect:  RIFF(12) + JUNK(8+28) + fmt(8+16) + data(8) = 80
+       SDRSharp:     RF64(12) + ds64(8+28) + fmt(8+16) + data(8) = 80  (always RF64)
        Perseus/Jag:  RIFF(12) + fmt(8+16) + rcvr(8+34) + data(8) = 86
     */
     uint64_t overhead = (out_fmt==FMT_SDRUNO)    ? 216 :
@@ -1472,30 +1482,38 @@ static int resamp_process_block(Resampler *rs,
     int P=rs->P, Q=rs->Q, tps=rs->tps;
     int out_count=0, in_idx=0;
 
-    while(out_count < out_max){
-        while(rs->phase >= P){
-            rs->phase -= P;
-            if(in_idx >= in_frames) return out_count;
-            if(++(rs->dly_pos) >= tps) rs->dly_pos = 0;
-            rs->dly_I[rs->dly_pos] = (float)in[in_idx*2+0];
-            rs->dly_Q[rs->dly_pos] = (float)in[in_idx*2+1];
-            in_idx++;
+    /* Drive by input: consume all in_frames, producing outputs as they fall due.
+     * The old "drive by output" loop exited mid-inner-while when input ran out,
+     * leaving rs->phase in a partial state (after some P-subtractions but before
+     * the outer-loop's += Q), so the phase at the start of the next block was
+     * wrong, causing a periodic timing error at the block rate (~19 Hz sidebands). */
+    while(in_idx < in_frames || rs->phase < P){
+        /* Produce all outputs whose input has already been consumed */
+        while(rs->phase < P){
+            if(out_count >= out_max) return out_count; /* safety */
+            const float *h = rs->sub[rs->phase];
+            float oI=0.0f, oQ=0.0f;
+            int dp = rs->dly_pos;
+            for(int t=0; t<tps; t++){
+                oI += h[t] * rs->dly_I[dp];
+                oQ += h[t] * rs->dly_Q[dp];
+                if(--dp < 0) dp = tps-1;
+            }
+            int vi=(int)lroundf(oI), vq=(int)lroundf(oQ);
+            if(vi >  32767) vi =  32767; else if(vi < -32768) vi = -32768;
+            if(vq >  32767) vq =  32767; else if(vq < -32768) vq = -32768;
+            out[out_count*2+0] = (int16_t)vi;
+            out[out_count*2+1] = (int16_t)vq;
+            out_count++;
+            rs->phase += Q;
         }
-        const float *h = rs->sub[rs->phase];
-        float oI=0.0f, oQ=0.0f;
-        int dp = rs->dly_pos;
-        for(int t=0; t<tps; t++){
-            oI += h[t] * rs->dly_I[dp];
-            oQ += h[t] * rs->dly_Q[dp];
-            if(--dp < 0) dp = tps-1;
-        }
-        int vi=(int)lroundf(oI), vq=(int)lroundf(oQ);
-        if(vi >  32767) vi =  32767; else if(vi < -32768) vi = -32768;
-        if(vq >  32767) vq =  32767; else if(vq < -32768) vq = -32768;
-        out[out_count*2+0] = (int16_t)vi;
-        out[out_count*2+1] = (int16_t)vq;
-        out_count++;
-        rs->phase += Q;
+        /* Consume one input sample */
+        if(in_idx >= in_frames) break;
+        rs->phase -= P;
+        if(++(rs->dly_pos) >= tps) rs->dly_pos = 0;
+        rs->dly_I[rs->dly_pos] = (float)in[in_idx*2+0];
+        rs->dly_Q[rs->dly_pos] = (float)in[in_idx*2+1];
+        in_idx++;
     }
     return out_count;
 }
@@ -1622,22 +1640,35 @@ static int copy_ddc(SeqReader *sr, FILE *fout,
             free(ibuf);free(obuf); return -1; }
     }
 
+    /* Align block size so FIR decimation AND resampler each produce a constant
+     * integer number of output samples per block.  With COPY_BUF_FRAMES=65536
+     * and D=5, the FIR produces 13107 or 13108 output samples alternately,
+     * causing periodic timing jitter at fs_in/COPY_BUF_FRAMES (~19 Hz for
+     * 1.25 MHz) that appears as sidebands in the DDC output spectrum.
+     * Requiring the block to be divisible by D*Q (where Q is the resampler's
+     * downsample factor) guarantees both stages see a whole number of cycles. */
+    int rs_Q = do_post_resamp ? poly_rs->Q : 1;
+    int align = D * rs_Q;
+    int BUF = (COPY_BUF_FRAMES / align) * align;
+    if(BUF < align) BUF = align;
+
     /* Running phase rotation: dc+j*ds = e^{j*phi}, step by delta_phi each sample */
     double dc=1.0, ds=0.0;
     double dc_step=cos(delta_phi), ds_step=sin(delta_phi);
     int head=0, phase=0;
+    uint64_t renorm_ctr=0;  /* global sample counter for renormalisation */
 
     /* When no pre-roll warmup is available (trim starts at frame 0),
      * suppress the first n_taps output samples which are computed
      * partly from the zero-initialised delay line. */
     int skip_out = (warmup_frames == 0) ? (n_taps + D - 1) / D : 0;
 
-    /* DC blocker on raw input I/Q — removes ADC bias that maps to a
-     * spike at exactly 0 Hz in every DDC output.
-     * y[n] = x[n] - x[n-1] + alpha*y[n-1]  (single-pole IIR highpass)
-     * alpha=0.9999 gives -3dB at ~8 Hz at 1.25 MHz sample rate — well
-     * below any MW broadcast signal, so no audible effect on content. */
-    const double dc_alpha = 0.9999;
+    /* DC blocker disabled — the IIR highpass was applying at the input
+     * sample rate and its cutoff/phase response was interacting with the
+     * quadrature mixer to produce sidelobes near DC in the DDC output.
+     * ADC bias (if any) will appear as a spike at DC in the DDC output
+     * and can be removed by SDR# / SDRuno's own DC offset correction. */
+    /* const double dc_alpha = 0.999995; -- DISABLED */
     double dcb_xIA=0,dcb_yIA=0, dcb_xQA=0,dcb_yQA=0;
     double dcb_xIB=0,dcb_yIB=0, dcb_xQB=0,dcb_yQB=0;
 
@@ -1655,16 +1686,14 @@ static int copy_ddc(SeqReader *sr, FILE *fout,
         size_t gf=seq_read_frames(sr,ibuf,batch);
         if(gf==0) break;
         for(int i=0;i<(int)gf;i++){
-            double xIA=ibuf[i*in_ch+0], xQA=ibuf[i*in_ch+1];
-            double IA=xIA-dcb_xIA+dc_alpha*dcb_yIA; dcb_xIA=xIA; dcb_yIA=IA;
-            double QA=xQA-dcb_xQA+dc_alpha*dcb_yQA; dcb_xQA=xQA; dcb_yQA=QA;
+            double IA=ibuf[i*in_ch+0], QA=ibuf[i*in_ch+1];
+            (void)dcb_xIA;(void)dcb_yIA;(void)dcb_xQA;(void)dcb_yQA;
             if(++head>=n_taps) head=0;
             dly_aI[head]=(float)(IA*dc-QA*ds);
             dly_aQ[head]=(float)(IA*ds+QA*dc);
             if(do_b){
-                double xIB=ibuf[i*in_ch+2], xQB=ibuf[i*in_ch+3];
-                double IB=xIB-dcb_xIB+dc_alpha*dcb_yIB; dcb_xIB=xIB; dcb_yIB=IB;
-                double QB=xQB-dcb_xQB+dc_alpha*dcb_yQB; dcb_xQB=xQB; dcb_yQB=QB;
+                double IB=ibuf[i*in_ch+2], QB=ibuf[i*in_ch+3];
+                (void)dcb_xIB;(void)dcb_yIB;(void)dcb_xQB;(void)dcb_yQB;
                 dly_bI[head]=(float)(IB*dc-QB*ds);
                 dly_bQ[head]=(float)(IB*ds+QB*dc);
             }
@@ -1683,24 +1712,20 @@ static int copy_ddc(SeqReader *sr, FILE *fout,
         if(g_cancel) break;
         wait_if_paused();
         if(g_cancel) break;
-        uint64_t batch=(left>(uint64_t)COPY_BUF_FRAMES)?
-                        (uint64_t)COPY_BUF_FRAMES:left;
+        uint64_t batch=(left>(uint64_t)BUF)?
+                        (uint64_t)BUF:left;
         size_t gf=seq_read_frames(sr,ibuf,batch);
         if(gf==0){ proc_log("\nWarning: source ended early.\n"); break; }
         int n_out=0;
 
         for(int i=0; i<(int)gf; i++){
-            /* DC blocker then frequency-shift into delay line */
-            double xIA=ibuf[i*in_ch+0], xQA=ibuf[i*in_ch+1];
-            double IA=xIA-dcb_xIA+dc_alpha*dcb_yIA; dcb_xIA=xIA; dcb_yIA=IA;
-            double QA=xQA-dcb_xQA+dc_alpha*dcb_yQA; dcb_xQA=xQA; dcb_yQA=QA;
+            /* Frequency-shift into delay line (DC blocker removed) */
+            double IA=ibuf[i*in_ch+0], QA=ibuf[i*in_ch+1];
             if(++head >= n_taps) head=0;
             dly_aI[head]=(float)(IA*dc - QA*ds);
             dly_aQ[head]=(float)(IA*ds + QA*dc);
             if(do_b){
-                double xIB=ibuf[i*in_ch+2], xQB=ibuf[i*in_ch+3];
-                double IB=xIB-dcb_xIB+dc_alpha*dcb_yIB; dcb_xIB=xIB; dcb_yIB=IB;
-                double QB=xQB-dcb_xQB+dc_alpha*dcb_yQB; dcb_xQB=xQB; dcb_yQB=QB;
+                double IB=ibuf[i*in_ch+2], QB=ibuf[i*in_ch+3];
                 dly_bI[head]=(float)(IB*dc - QB*ds);
                 dly_bQ[head]=(float)(IB*ds + QB*dc);
             }
@@ -1709,8 +1734,14 @@ static int copy_ddc(SeqReader *sr, FILE *fout,
             double dc2=dc*dc_step - ds*ds_step;
             double ds2=dc*ds_step + ds*dc_step;
             dc=dc2; ds=ds2;
-            /* Renormalise every 4096 samples to prevent drift */
-            if((i&4095)==0){
+            /* Renormalise every 4096 samples to prevent drift.
+             * Use a GLOBAL counter (not block-local i) so the renorm interval
+             * is uniform across block boundaries.  With block-local i the last
+             * renorm of one block and the first of the next are separated by
+             * only (BUF % 4096) samples instead of 4096, creating a periodic
+             * amplitude wobble at the block rate (~19 Hz) visible as AM
+             * sidebands on every carrier. */
+            if((++renorm_ctr & 4095)==0){
                 double inv=1.0/sqrt(dc*dc+ds*ds);
                 dc*=inv; ds*=inv;
             }
@@ -2678,24 +2709,34 @@ write_error:
 #define COL_STATUS  4
 
 /* ------------------------------------------------------------------ */
-/*  Colours                                                            */
+/*  Colours                                                           */
 /* ------------------------------------------------------------------ */
-#define CLR_HEADER_BG   RGB(10,  36,  99)
-#define CLR_HEADER_TEXT RGB(240, 240, 240)
-#define CLR_RUN_BG      RGB(0,   158, 87 )   /* green  — idle, click to Run */
-#define CLR_RUN_HOT     RGB(0,   134, 74 )
-#define CLR_PAUSE_BG    RGB(217, 119, 6  )   /* amber  — running, click to Pause */
-#define CLR_PAUSE_HOT   RGB(184, 101, 5  )
-#define CLR_RESUME_BG   RGB(0,   120, 215)   /* blue   — paused, click to Resume */
-#define CLR_RESUME_HOT  RGB(0,   102, 180)
+#define CLR_BG          GetSysColor(COLOR_BTNFACE)
+#define CLR_BG2         GetSysColor(COLOR_BTNFACE)
+#define CLR_EDIT_BG     GetSysColor(COLOR_WINDOW)
+#define CLR_TEXT        GetSysColor(COLOR_BTNTEXT)
+#define CLR_TEXT_DIM    GetSysColor(COLOR_GRAYTEXT)
+#define CLR_ACCENT      RGB(0,   120, 215)   /* Windows blue */
+#define CLR_ACCENT_HOT  RGB(0,   150, 255)
+#define CLR_ACCENT_DIM  RGB(0,    80, 160)
+#define CLR_HEADER_BG   GetSysColor(COLOR_BTNFACE)
+#define CLR_HEADER_TEXT GetSysColor(COLOR_BTNTEXT)
+#define CLR_SEP         GetSysColor(COLOR_BTNSHADOW)
+/* Run / Pause / Resume / Cancel */
+#define CLR_RUN_BG      RGB(0,   160, 100)   /* green  — idle */
+#define CLR_RUN_HOT     RGB(0,   185, 118)
+#define CLR_PAUSE_BG    RGB(200, 110, 0  )   /* amber  — running */
+#define CLR_PAUSE_HOT   RGB(220, 130, 0  )
+#define CLR_RESUME_BG   RGB(0,   120, 215)   /* blue   — paused */
+#define CLR_RESUME_HOT  RGB(0,   140, 240)
 #define CLR_RUN_TEXT    RGB(255, 255, 255)
-#define CLR_CANCEL_BG       RGB(196, 43,  43 )   /* red — enabled */
-#define CLR_CANCEL_HOT      RGB(165, 32,  32 )
-#define CLR_CANCEL_DIS_BG   RGB(229, 229, 229)   /* grey — disabled */
-#define CLR_CANCEL_DIS_TEXT RGB(160, 160, 160)
-#define CLR_BG          RGB(245, 245, 245)
-#define CLR_SEG_ON      RGB(0,   180,   0)
-#define CLR_SEG_OFF     RGB(220, 220, 220)
+#define CLR_CANCEL_BG       RGB(185, 38,  38)
+#define CLR_CANCEL_HOT      RGB(210, 50,  50)
+#define CLR_CANCEL_DIS_BG   RGB(50,  53,  60)
+#define CLR_CANCEL_DIS_TEXT RGB(100, 104, 115)
+/* Progress bar segments */
+#define CLR_SEG_ON      CLR_ACCENT
+#define CLR_SEG_OFF     RGB(50,  53,  62)
 
 /* ------------------------------------------------------------------ */
 /*  Batch job structure                                                */
@@ -2735,9 +2776,8 @@ static HANDLE    g_hprocess   = NULL;
 static volatile BOOL g_cancel = FALSE;  /* set to TRUE to abort processing thread */
 static volatile BOOL g_pause  = FALSE;  /* set to TRUE to suspend processing thread */
 static int       g_progress   = 0;
-static int       g_header_h   = 52;
-static HBRUSH    g_hbr_bg     = NULL;
-static HBRUSH    g_hbr_header = NULL;
+static int       g_header_h   = 44;
+static HBRUSH    g_hbr_bg     = NULL;  /* subtle tint background */
 static HFONT     g_font       = NULL;
 static HFONT     g_font_bold  = NULL;
 static HFONT     g_font_mono  = NULL;
@@ -2746,6 +2786,14 @@ static wchar_t   g_exedir[MAX_PATH];
 
 static BatchJob  g_jobs[MAX_JOBS];
 static int       g_job_count  = 0;
+
+/* Forward declarations for button-state helpers (defined after draw code) */
+static void radio_check(HWND hwnd, int id_first, int id_last, int id_check);
+static void fmt_check(HWND hwnd, int id_check);
+static void btn_set_check(HWND hwnd, int id, BOOL on);
+static void btn_check_group(HWND hwnd, int checked_id, const int *ids, int n);
+static BOOL IsBtnChecked(HWND hwnd, int id);
+static BOOL IsFmtChecked(HWND hwnd, int id);
 
 /* ------------------------------------------------------------------ */
 /*  INI helpers                                                        */
@@ -2778,20 +2826,20 @@ static void update_run_batch_button(void);   /* forward declaration */
 static void save_settings(void)
 {
     wchar_t b[MAX_PATH];
-    ini_wi(L"S",L"Trim",  IsDlgButtonChecked(g_hwnd,ID_MODE_TRIM)?1:0);
+    ini_wi(L"S",L"Trim",  IsBtnChecked(g_hwnd,ID_MODE_TRIM)?1:0);
     /* Trim times not saved — always start fresh per file */
     ini_wi(L"S",L"Chan",
-        IsDlgButtonChecked(g_hwnd,ID_CHAN_CH1)?1:
-        IsDlgButtonChecked(g_hwnd,ID_CHAN_CH2)?2:0);
+        IsBtnChecked(g_hwnd,ID_CHAN_CH1)?1:
+        IsBtnChecked(g_hwnd,ID_CHAN_CH2)?2:0);
     ini_wi(L"S",L"Fmt",
-        IsDlgButtonChecked(g_hwnd,ID_FMT_LINRAD)    ?1:
-        IsDlgButtonChecked(g_hwnd,ID_FMT_WAVVIEWDX) ?2:
-        IsDlgButtonChecked(g_hwnd,ID_FMT_SDRUNO)    ?3:
-        IsDlgButtonChecked(g_hwnd,ID_FMT_SDRCONNECT)?4:
-        IsDlgButtonChecked(g_hwnd,ID_FMT_PERSEUS)   ?5:
-        IsDlgButtonChecked(g_hwnd,ID_FMT_JAGUAR)    ?6:
-        IsDlgButtonChecked(g_hwnd,ID_FMT_SDRSHARP)  ?7:0);
-    ini_wi(L"S",L"DDC", IsDlgButtonChecked(g_hwnd,ID_DDC_CHECK)?1:0);
+        IsFmtChecked(g_hwnd,ID_FMT_LINRAD)    ?1:
+        IsFmtChecked(g_hwnd,ID_FMT_WAVVIEWDX) ?2:
+        IsFmtChecked(g_hwnd,ID_FMT_SDRUNO)    ?3:
+        IsFmtChecked(g_hwnd,ID_FMT_SDRCONNECT)?4:
+        IsFmtChecked(g_hwnd,ID_FMT_PERSEUS)   ?5:
+        IsFmtChecked(g_hwnd,ID_FMT_JAGUAR)    ?6:
+        IsFmtChecked(g_hwnd,ID_FMT_SDRSHARP)  ?7:0);
+    ini_wi(L"S",L"DDC", IsBtnChecked(g_hwnd,ID_DDC_CHECK)?1:0);
     GetWindowTextW(GetDlgItem(g_hwnd,ID_DDC_CENTRE),b,16); ini_ws(L"S",L"DDCcf",b);
     ini_ws(L"S",L"OutFolder",g_out_folder);
     { HWND hcb=GetDlgItem(g_hwnd,ID_DDC_BW);
@@ -2807,21 +2855,21 @@ static void restore_settings(void)
 {
     wchar_t b[MAX_PATH];
     int trim=ini_ri(L"S",L"Trim",0);
-    CheckRadioButton(g_hwnd,ID_MODE_FULL,ID_MODE_TRIM,trim?ID_MODE_TRIM:ID_MODE_FULL);
+    radio_check(g_hwnd,ID_MODE_FULL,ID_MODE_TRIM,trim?ID_MODE_TRIM:ID_MODE_FULL);
     EnableWindow(GetDlgItem(g_hwnd,ID_START_EDIT),trim);
     EnableWindow(GetDlgItem(g_hwnd,ID_END_EDIT),  trim);
     /* Trim times not restored — always blank on startup */
     int chan=ini_ri(L"S",L"Chan",0);
-    CheckRadioButton(g_hwnd,ID_CHAN_DUAL,ID_CHAN_CH2,
+    radio_check(g_hwnd,ID_CHAN_DUAL,ID_CHAN_CH2,
         chan==1?ID_CHAN_CH1:chan==2?ID_CHAN_CH2:ID_CHAN_DUAL);
     int fmt=ini_ri(L"S",L"Fmt",0);
-    CheckRadioButton(g_hwnd,ID_FMT_SAME,ID_FMT_SDRSHARP,
+    fmt_check(g_hwnd,
         fmt==1?ID_FMT_LINRAD:fmt==2?ID_FMT_WAVVIEWDX:
         fmt==3?ID_FMT_SDRUNO:fmt==4?ID_FMT_SDRCONNECT:
         fmt==5?ID_FMT_PERSEUS:fmt==6?ID_FMT_JAGUAR:
         fmt==7?ID_FMT_SDRSHARP:ID_FMT_SAME);
     int ddc=ini_ri(L"S",L"DDC",0);
-    CheckDlgButton(g_hwnd,ID_DDC_CHECK,ddc?BST_CHECKED:BST_UNCHECKED);
+    btn_set_check(g_hwnd,ID_DDC_CHECK,ddc);
     EnableWindow(GetDlgItem(g_hwnd,ID_DDC_CENTRE),ddc);
     EnableWindow(GetDlgItem(g_hwnd,ID_DDC_BW),    ddc);
     ini_rs(L"S",L"DDCcf",L"",b,16); SetWindowTextW(GetDlgItem(g_hwnd,ID_DDC_CENTRE),b);
@@ -3117,24 +3165,24 @@ static BOOL predict_outfile(const wchar_t *inpath,wchar_t *outfile,int n)
     FileInfo fi;
     if(!probe_file(inpath,&fi)) return FALSE;
     int out_fmt;
-    if     (IsDlgButtonChecked(g_hwnd,ID_FMT_LINRAD))     out_fmt=0;
-    else if(IsDlgButtonChecked(g_hwnd,ID_FMT_WAVVIEWDX))  out_fmt=1;
-    else if(IsDlgButtonChecked(g_hwnd,ID_FMT_SDRUNO))     out_fmt=2;
-    else if(IsDlgButtonChecked(g_hwnd,ID_FMT_SDRCONNECT)) out_fmt=3;
-    else if(IsDlgButtonChecked(g_hwnd,ID_FMT_PERSEUS))    out_fmt=4;
-    else if(IsDlgButtonChecked(g_hwnd,ID_FMT_JAGUAR))     out_fmt=5;
-    else if(IsDlgButtonChecked(g_hwnd,ID_FMT_SDRSHARP))   out_fmt=6;
+    if     (IsFmtChecked(g_hwnd,ID_FMT_LINRAD))     out_fmt=0;
+    else if(IsFmtChecked(g_hwnd,ID_FMT_WAVVIEWDX))  out_fmt=1;
+    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRUNO))     out_fmt=2;
+    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRCONNECT)) out_fmt=3;
+    else if(IsFmtChecked(g_hwnd,ID_FMT_PERSEUS))    out_fmt=4;
+    else if(IsFmtChecked(g_hwnd,ID_FMT_JAGUAR))     out_fmt=5;
+    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRSHARP))   out_fmt=6;
     else out_fmt=fi.fmt;
     if(out_fmt<0) out_fmt=0;
     int dual_out=fi.dual;
-    if(IsDlgButtonChecked(g_hwnd,ID_CHAN_CH1)||IsDlgButtonChecked(g_hwnd,ID_CHAN_CH2)) dual_out=0;
+    if(IsBtnChecked(g_hwnd,ID_CHAN_CH1)||IsBtnChecked(g_hwnd,ID_CHAN_CH2)) dual_out=0;
     int cf=fi.centre_hz;
-    if(IsDlgButtonChecked(g_hwnd,ID_DDC_CHECK)){
+    if(IsBtnChecked(g_hwnd,ID_DDC_CHECK)){
         wchar_t buf[16]; GetWindowTextW(GetDlgItem(g_hwnd,ID_DDC_CENTRE),buf,16);
         int ddc_cf=_wtoi(buf); if(ddc_cf>0) cf=ddc_cf*1000;
     }
     int sy=fi.year,smo=fi.mon,sd=fi.day,sh=fi.hour,smi=fi.min,ss=fi.sec;
-    if(IsDlgButtonChecked(g_hwnd,ID_MODE_TRIM)){
+    if(IsBtnChecked(g_hwnd,ID_MODE_TRIM)){
         wchar_t buf[8]; int hh=0,mm=0,hh_s=0;
         GetWindowTextW(GetDlgItem(g_hwnd,ID_START_EDIT),buf,8);
         if(wcslen(buf)==6) swscanf(buf,L"%2d%2d%2d",&hh,&mm,&hh_s);
@@ -3148,7 +3196,7 @@ static BOOL predict_outfile(const wchar_t *inpath,wchar_t *outfile,int n)
         } else { sy=fi.year; smo=fi.mon; sd=fi.day; sh=hh; smi=mm; ss=hh_s; }
     }
     int sr=fi.sample_rate;
-    if(IsDlgButtonChecked(g_hwnd,ID_DDC_CHECK)){
+    if(IsBtnChecked(g_hwnd,ID_DDC_CHECK)){
         HWND hcb=GetDlgItem(g_hwnd,ID_DDC_BW);
         int sel=(int)SendMessageW(hcb,CB_GETCURSEL,0,0);
         if(sel>=0){
@@ -3204,7 +3252,7 @@ static BOOL build_cmdline(wchar_t *cmd,int n)
     }
     /* argv[0] is a placeholder — sdr_process_args ignores it */
     _snwprintf(cmd,n,L"sdrtrimgui \"%s\"",input);
-    if(IsDlgButtonChecked(g_hwnd,ID_MODE_TRIM)){
+    if(IsBtnChecked(g_hwnd,ID_MODE_TRIM)){
         wchar_t s[10],e[10];
         GetWindowTextW(GetDlgItem(g_hwnd,ID_START_EDIT),s,10);
         GetWindowTextW(GetDlgItem(g_hwnd,ID_END_EDIT),  e,10);
@@ -3216,16 +3264,16 @@ static BOOL build_cmdline(wchar_t *cmd,int n)
         wchar_t t[MAX_PATH]; _snwprintf(t,MAX_PATH,L"%s %s %s",cmd,s,e);
         wcsncpy(cmd,t,n-1);
     }
-    if     (IsDlgButtonChecked(g_hwnd,ID_CHAN_CH1)) wcsncat(cmd,L" --ch1",n-wcslen(cmd)-1);
-    else if(IsDlgButtonChecked(g_hwnd,ID_CHAN_CH2)) wcsncat(cmd,L" --ch2",n-wcslen(cmd)-1);
-    if     (IsDlgButtonChecked(g_hwnd,ID_FMT_LINRAD))     wcsncat(cmd,L" linrad",    n-wcslen(cmd)-1);
-    else if(IsDlgButtonChecked(g_hwnd,ID_FMT_WAVVIEWDX))  wcsncat(cmd,L" wavviewdx", n-wcslen(cmd)-1);
-    else if(IsDlgButtonChecked(g_hwnd,ID_FMT_SDRUNO))     wcsncat(cmd,L" sdruno",    n-wcslen(cmd)-1);
-    else if(IsDlgButtonChecked(g_hwnd,ID_FMT_SDRCONNECT)) wcsncat(cmd,L" sdrconnect",n-wcslen(cmd)-1);
-    else if(IsDlgButtonChecked(g_hwnd,ID_FMT_PERSEUS))    wcsncat(cmd,L" perseus",   n-wcslen(cmd)-1);
-    else if(IsDlgButtonChecked(g_hwnd,ID_FMT_JAGUAR))     wcsncat(cmd,L" jaguar",    n-wcslen(cmd)-1);
-    else if(IsDlgButtonChecked(g_hwnd,ID_FMT_SDRSHARP))   wcsncat(cmd,L" sdrsharp",  n-wcslen(cmd)-1);
-    if(IsDlgButtonChecked(g_hwnd,ID_DDC_CHECK)){
+    if     (IsBtnChecked(g_hwnd,ID_CHAN_CH1)) wcsncat(cmd,L" --ch1",n-wcslen(cmd)-1);
+    else if(IsBtnChecked(g_hwnd,ID_CHAN_CH2)) wcsncat(cmd,L" --ch2",n-wcslen(cmd)-1);
+    if     (IsFmtChecked(g_hwnd,ID_FMT_LINRAD))     wcsncat(cmd,L" linrad",    n-wcslen(cmd)-1);
+    else if(IsFmtChecked(g_hwnd,ID_FMT_WAVVIEWDX))  wcsncat(cmd,L" wavviewdx", n-wcslen(cmd)-1);
+    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRUNO))     wcsncat(cmd,L" sdruno",    n-wcslen(cmd)-1);
+    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRCONNECT)) wcsncat(cmd,L" sdrconnect",n-wcslen(cmd)-1);
+    else if(IsFmtChecked(g_hwnd,ID_FMT_PERSEUS))    wcsncat(cmd,L" perseus",   n-wcslen(cmd)-1);
+    else if(IsFmtChecked(g_hwnd,ID_FMT_JAGUAR))     wcsncat(cmd,L" jaguar",    n-wcslen(cmd)-1);
+    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRSHARP))   wcsncat(cmd,L" sdrsharp",  n-wcslen(cmd)-1);
+    if(IsBtnChecked(g_hwnd,ID_DDC_CHECK)){
         /* cf in GUI is kHz; --ddc now takes Hz Hz */
         wchar_t cf_khz[16]={0}; wchar_t cf[32]={0},bw[32]={0};
         GetWindowTextW(GetDlgItem(g_hwnd,ID_DDC_CENTRE),cf_khz,16);
@@ -3253,11 +3301,11 @@ static BOOL build_cmdline(wchar_t *cmd,int n)
         wcsncat(cmd,d,n-wcslen(cmd)-1);
     }
     /* Append --24bit flag for Perseus output if 24-bit is selected */
-    if(IsDlgButtonChecked(g_hwnd,ID_FMT_PERSEUS) &&
-       IsDlgButtonChecked(g_hwnd,ID_OUT_24BIT)){
+    if(IsFmtChecked(g_hwnd,ID_FMT_PERSEUS) &&
+       IsBtnChecked(g_hwnd,ID_OUT_24BIT)){
         wcsncat(cmd,L" --24bit",n-wcslen(cmd)-1);
-    } else if(IsDlgButtonChecked(g_hwnd,ID_FMT_PERSEUS) &&
-              IsDlgButtonChecked(g_hwnd,ID_OUT_16BIT)){
+    } else if(IsFmtChecked(g_hwnd,ID_FMT_PERSEUS) &&
+              IsBtnChecked(g_hwnd,ID_OUT_16BIT)){
         wcsncat(cmd,L" --16bit",n-wcslen(cmd)-1);
     }
     /* Append --outdir if a custom output folder is set */
@@ -3282,7 +3330,7 @@ static void build_op_desc(wchar_t *desc,int n)
 {
     wchar_t parts[128]={0};
     /* Mode */
-    if(IsDlgButtonChecked(g_hwnd,ID_MODE_TRIM)){
+    if(IsBtnChecked(g_hwnd,ID_MODE_TRIM)){
         wchar_t s[10]={0},e[10]={0};
         GetWindowTextW(GetDlgItem(g_hwnd,ID_START_EDIT),s,10);
         GetWindowTextW(GetDlgItem(g_hwnd,ID_END_EDIT),  e,10);
@@ -3291,20 +3339,20 @@ static void build_op_desc(wchar_t *desc,int n)
         wcsncpy(parts,L"Full file",64);
     }
     /* Channel */
-    if     (IsDlgButtonChecked(g_hwnd,ID_CHAN_CH1)) wcsncat(parts,L" ch1",128-wcslen(parts)-1);
-    else if(IsDlgButtonChecked(g_hwnd,ID_CHAN_CH2)) wcsncat(parts,L" ch2",128-wcslen(parts)-1);
+    if     (IsBtnChecked(g_hwnd,ID_CHAN_CH1)) wcsncat(parts,L" ch1",128-wcslen(parts)-1);
+    else if(IsBtnChecked(g_hwnd,ID_CHAN_CH2)) wcsncat(parts,L" ch2",128-wcslen(parts)-1);
     /* Format */
     const wchar_t *fmt=L"";
-    if     (IsDlgButtonChecked(g_hwnd,ID_FMT_LINRAD))     fmt=L" \u2192 linrad";
-    else if(IsDlgButtonChecked(g_hwnd,ID_FMT_WAVVIEWDX))  fmt=L" \u2192 wavviewdx";
-    else if(IsDlgButtonChecked(g_hwnd,ID_FMT_SDRUNO))     fmt=L" \u2192 sdruno";
-    else if(IsDlgButtonChecked(g_hwnd,ID_FMT_SDRCONNECT)) fmt=L" \u2192 sdrconnect";
-    else if(IsDlgButtonChecked(g_hwnd,ID_FMT_PERSEUS))    fmt=L" \u2192 perseus";
-    else if(IsDlgButtonChecked(g_hwnd,ID_FMT_JAGUAR))     fmt=L" \u2192 jaguar";
-    else if(IsDlgButtonChecked(g_hwnd,ID_FMT_SDRSHARP))   fmt=L" \u2192 sdr#";
+    if     (IsFmtChecked(g_hwnd,ID_FMT_LINRAD))     fmt=L" \u2192 linrad";
+    else if(IsFmtChecked(g_hwnd,ID_FMT_WAVVIEWDX))  fmt=L" \u2192 wavviewdx";
+    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRUNO))     fmt=L" \u2192 sdruno";
+    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRCONNECT)) fmt=L" \u2192 sdrconnect";
+    else if(IsFmtChecked(g_hwnd,ID_FMT_PERSEUS))    fmt=L" \u2192 perseus";
+    else if(IsFmtChecked(g_hwnd,ID_FMT_JAGUAR))     fmt=L" \u2192 jaguar";
+    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRSHARP))   fmt=L" \u2192 sdr#";
     wcsncat(parts,fmt,128-wcslen(parts)-1);
     /* DDC */
-    if(IsDlgButtonChecked(g_hwnd,ID_DDC_CHECK)){
+    if(IsBtnChecked(g_hwnd,ID_DDC_CHECK)){
         wchar_t cf[16]={0}; wchar_t bw_lbl[32]={0};
         GetWindowTextW(GetDlgItem(g_hwnd,ID_DDC_CENTRE),cf,16);
         { HWND hcb=GetDlgItem(g_hwnd,ID_DDC_BW);
@@ -3385,7 +3433,7 @@ static void update_channel_controls(void)
     EnableWindow(GetDlgItem(g_hwnd,ID_CHAN_CH2),  dual);
     /* If single-channel, force Tuner A and uncheck Dual/Tuner B */
     if(!dual){
-        CheckRadioButton(g_hwnd,ID_CHAN_DUAL,ID_CHAN_CH2,ID_CHAN_CH1);
+        radio_check(g_hwnd,ID_CHAN_DUAL,ID_CHAN_CH2,ID_CHAN_CH1);
     }
 }
 
@@ -3427,14 +3475,14 @@ static void update_24bit_control(int out_sample_rate, int in_bps, BOOL perseus_o
     ShowWindow(GetDlgItem(g_hwnd, ID_OUT_24BIT), show_choice ? SW_SHOW : SW_HIDE);
 
     if(!perseus_out || force16){
-        CheckRadioButton(g_hwnd, ID_OUT_16BIT, ID_OUT_24BIT, ID_OUT_16BIT);
+        radio_check(g_hwnd, ID_OUT_16BIT, ID_OUT_24BIT, ID_OUT_16BIT);
         return;
     }
     if(set_default){
         /* Default to match the input bit depth — 24-bit if input is 24-bit,
          * 16-bit otherwise (e.g. converting from Linrad/SDRuno). */
         BOOL def24 = (in_bps == 24);
-        CheckRadioButton(g_hwnd, ID_OUT_16BIT, ID_OUT_24BIT,
+        radio_check(g_hwnd, ID_OUT_16BIT, ID_OUT_24BIT,
                          def24 ? ID_OUT_24BIT : ID_OUT_16BIT);
     }
 }
@@ -3445,7 +3493,7 @@ static void update_ddc_decim_label(void)
     if(!hlbl) return;
     HWND hcb = GetDlgItem(g_hwnd, ID_DDC_BW);
     int sel = (int)SendMessageW(hcb, CB_GETCURSEL, 0, 0);
-    if(!IsDlgButtonChecked(g_hwnd, ID_DDC_CHECK) || sel < 0){
+    if(!IsBtnChecked(g_hwnd, ID_DDC_CHECK) || sel < 0){
         SetWindowTextW(hlbl, L"");
         return;
     }
@@ -3493,43 +3541,43 @@ static void update_format_controls(void)
         BOOL ok_per=FALSE;
         for(int i=0;perseus_rates[i];i++) if(fi.sample_rate==perseus_rates[i]){ok_per=TRUE;break;}
         if(!ok_per){
-            if(IsDlgButtonChecked(g_hwnd,ID_FMT_PERSEUS))
-                CheckRadioButton(g_hwnd,ID_FMT_SAME,ID_FMT_SDRSHARP,ID_FMT_SAME);
+            if(IsFmtChecked(g_hwnd,ID_FMT_PERSEUS))
+                fmt_check(g_hwnd,ID_FMT_SAME);
             EnableWindow(GetDlgItem(g_hwnd,ID_FMT_PERSEUS), FALSE);
         }
         /* Jaguar output: available at any sample rate (resampler converts to 1,600,000 Hz)
          * except when DDC is active at a non-Jaguar rate */
-        BOOL ok_jag = !IsDlgButtonChecked(g_hwnd,ID_DDC_CHECK); /* Jaguar available for passthrough at any rate */
+        BOOL ok_jag = !IsBtnChecked(g_hwnd,ID_DDC_CHECK); /* Jaguar available for passthrough at any rate */
         if(!ok_jag){
-            if(IsDlgButtonChecked(g_hwnd,ID_FMT_JAGUAR))
-                CheckRadioButton(g_hwnd,ID_FMT_SAME,ID_FMT_SDRSHARP,ID_FMT_SAME);
+            if(IsFmtChecked(g_hwnd,ID_FMT_JAGUAR))
+                fmt_check(g_hwnd,ID_FMT_SAME);
             EnableWindow(GetDlgItem(g_hwnd,ID_FMT_JAGUAR), FALSE);
         }
     }
 
-    BOOL trimming   = IsDlgButtonChecked(g_hwnd,ID_MODE_TRIM);
-    BOOL ddc        = IsDlgButtonChecked(g_hwnd,ID_DDC_CHECK);
+    BOOL trimming   = IsBtnChecked(g_hwnd,ID_MODE_TRIM);
+    BOOL ddc        = IsBtnChecked(g_hwnd,ID_DDC_CHECK);
 
     /* SDRuno stores sample rate in the fmt chunk — no rate restriction needed */
     /* ch1/ch2 only counts as extraction when input is dual-channel */
     BOOL ch_extract = fi.dual &&
-                      (IsDlgButtonChecked(g_hwnd,ID_CHAN_CH1) ||
-                       IsDlgButtonChecked(g_hwnd,ID_CHAN_CH2));
+                      (IsBtnChecked(g_hwnd,ID_CHAN_CH1) ||
+                       IsBtnChecked(g_hwnd,ID_CHAN_CH2));
     BOOL dual_out   = fi.dual && !ch_extract;
 
     /* Perseus/Jaguar cross-format: only allow at 2,000,000 Hz (both 16-bit). */
     if(fi.fmt==4){  /* Perseus input */
         BOOL allow_jag = (fi.sample_rate == 2000000);
         if(!allow_jag){
-            if(IsDlgButtonChecked(g_hwnd,ID_FMT_JAGUAR))
-                CheckRadioButton(g_hwnd,ID_FMT_SAME,ID_FMT_SDRSHARP,ID_FMT_PERSEUS);
+            if(IsFmtChecked(g_hwnd,ID_FMT_JAGUAR))
+                fmt_check(g_hwnd,ID_FMT_PERSEUS);
         }
         EnableWindow(GetDlgItem(g_hwnd,ID_FMT_JAGUAR), allow_jag);
     } else if(fi.fmt==5){  /* Jaguar input */
         BOOL allow_per = (fi.sample_rate == 2000000);
         if(!allow_per){
-            if(IsDlgButtonChecked(g_hwnd,ID_FMT_PERSEUS))
-                CheckRadioButton(g_hwnd,ID_FMT_SAME,ID_FMT_SDRSHARP,ID_FMT_JAGUAR);
+            if(IsFmtChecked(g_hwnd,ID_FMT_PERSEUS))
+                fmt_check(g_hwnd,ID_FMT_JAGUAR);
         }
         EnableWindow(GetDlgItem(g_hwnd,ID_FMT_PERSEUS), allow_per);
     }
@@ -3550,9 +3598,9 @@ static void update_format_controls(void)
       for(int ni=0; nat[ni] && !native_ddc; ni++)
           if(ddc_out_rate==nat[ni]) native_ddc=TRUE;
       if(!native_ddc){
-          if(IsDlgButtonChecked(g_hwnd,ID_FMT_PERSEUS)||
-             IsDlgButtonChecked(g_hwnd,ID_FMT_JAGUAR))
-              CheckRadioButton(g_hwnd,ID_FMT_SAME,ID_FMT_SDRSHARP,ID_FMT_SAME);
+          if(IsFmtChecked(g_hwnd,ID_FMT_PERSEUS)||
+             IsFmtChecked(g_hwnd,ID_FMT_JAGUAR))
+              fmt_check(g_hwnd,ID_FMT_SAME);
           EnableWindow(GetDlgItem(g_hwnd,ID_FMT_PERSEUS), FALSE);
           EnableWindow(GetDlgItem(g_hwnd,ID_FMT_JAGUAR),  FALSE);
       }
@@ -3561,12 +3609,12 @@ static void update_format_controls(void)
      * 1,999,000 Hz has prime factor 1999 â allow DDC but warn of ~0.05% error. */
     /* Resolve effective output format for BW filter */
     int eff_fmt_bw = fi.fmt;  /* default: same as input */
-    if(IsDlgButtonChecked(g_hwnd,ID_FMT_PERSEUS))     eff_fmt_bw=4;
-    else if(IsDlgButtonChecked(g_hwnd,ID_FMT_JAGUAR))  eff_fmt_bw=5;
-    else if(IsDlgButtonChecked(g_hwnd,ID_FMT_LINRAD))  eff_fmt_bw=0;
-    else if(IsDlgButtonChecked(g_hwnd,ID_FMT_WAVVIEWDX)) eff_fmt_bw=1;
-    else if(IsDlgButtonChecked(g_hwnd,ID_FMT_SDRUNO))  eff_fmt_bw=2;
-    else if(IsDlgButtonChecked(g_hwnd,ID_FMT_SDRCONNECT)) eff_fmt_bw=3;
+    if(IsFmtChecked(g_hwnd,ID_FMT_PERSEUS))     eff_fmt_bw=4;
+    else if(IsFmtChecked(g_hwnd,ID_FMT_JAGUAR))  eff_fmt_bw=5;
+    else if(IsFmtChecked(g_hwnd,ID_FMT_LINRAD))  eff_fmt_bw=0;
+    else if(IsFmtChecked(g_hwnd,ID_FMT_WAVVIEWDX)) eff_fmt_bw=1;
+    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRUNO))  eff_fmt_bw=2;
+    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRCONNECT)) eff_fmt_bw=3;
     static int last_bw_sr=0, last_bw_fmt=-1;
     int n_ddc_opts;
     if(fi.sample_rate!=last_bw_sr || eff_fmt_bw!=last_bw_fmt){
@@ -3595,8 +3643,8 @@ static void update_format_controls(void)
         SetWindowTextW(hu,L"⚠ Frequency accuracy ±0.05%");
         ShowWindow(hu,SW_SHOW);
     } else if(n_ddc_opts == 0){
-        if(IsDlgButtonChecked(g_hwnd,ID_DDC_CHECK)){
-            CheckDlgButton(g_hwnd,ID_DDC_CHECK,BST_UNCHECKED);
+        if(IsBtnChecked(g_hwnd,ID_DDC_CHECK)){
+            btn_set_check(g_hwnd,ID_DDC_CHECK,FALSE);
             EnableWindow(GetDlgItem(g_hwnd,ID_DDC_CENTRE),FALSE);
             EnableWindow(GetDlgItem(g_hwnd,ID_DDC_BW),    FALSE);
         }
@@ -3611,14 +3659,13 @@ static void update_format_controls(void)
     /* For dual output, sdruno and sdrconnect are never valid (single-tuner only) */
     if(dual_out){
         /* Disable WAV formats — they can't hold dual-tuner data */
-        BOOL wav_sel = IsDlgButtonChecked(g_hwnd,ID_FMT_SDRUNO) ||
-                       IsDlgButtonChecked(g_hwnd,ID_FMT_SDRCONNECT) ||
-                       IsDlgButtonChecked(g_hwnd,ID_FMT_SDRSHARP) ||
-                       IsDlgButtonChecked(g_hwnd,ID_FMT_PERSEUS) ||
-                       IsDlgButtonChecked(g_hwnd,ID_FMT_JAGUAR);
+        BOOL wav_sel = IsFmtChecked(g_hwnd,ID_FMT_SDRUNO) ||
+                       IsFmtChecked(g_hwnd,ID_FMT_SDRCONNECT) ||
+                       IsFmtChecked(g_hwnd,ID_FMT_SDRSHARP) ||
+                       IsFmtChecked(g_hwnd,ID_FMT_PERSEUS) ||
+                       IsFmtChecked(g_hwnd,ID_FMT_JAGUAR);
         if(wav_sel)
-            CheckRadioButton(g_hwnd,ID_FMT_SAME,ID_FMT_SDRSHARP,
-                fi.fmt==0?ID_FMT_LINRAD:ID_FMT_WAVVIEWDX);
+            fmt_check(g_hwnd,fi.fmt==0?ID_FMT_LINRAD:ID_FMT_WAVVIEWDX);
         EnableWindow(GetDlgItem(g_hwnd,ID_FMT_SDRUNO),     FALSE);
         EnableWindow(GetDlgItem(g_hwnd,ID_FMT_SDRCONNECT), FALSE);
         EnableWindow(GetDlgItem(g_hwnd,ID_FMT_SDRSHARP),   FALSE);
@@ -3629,10 +3676,10 @@ static void update_format_controls(void)
             int noop_id = (fi.fmt==0)?ID_FMT_LINRAD:
                           (fi.fmt==1)?ID_FMT_WAVVIEWDX:-1;
             if(noop_id>=0){
-                if(IsDlgButtonChecked(g_hwnd,ID_FMT_SAME)||
-                   IsDlgButtonChecked(g_hwnd,noop_id)){
+                if(IsFmtChecked(g_hwnd,ID_FMT_SAME)||
+                   IsBtnChecked(g_hwnd,noop_id)){
                     int other = (noop_id==ID_FMT_LINRAD)?ID_FMT_WAVVIEWDX:ID_FMT_LINRAD;
-                    CheckRadioButton(g_hwnd,ID_FMT_SAME,ID_FMT_SDRSHARP,other);
+                    fmt_check(g_hwnd,other);
                 }
                 EnableWindow(GetDlgItem(g_hwnd,noop_id),    FALSE);
                 EnableWindow(GetDlgItem(g_hwnd,ID_FMT_SAME),FALSE);
@@ -3649,11 +3696,11 @@ static void update_format_controls(void)
     /* Update bit-depth radio visibility — only for Perseus output */
     {
         /* Effective output format — resolve "Same as input" */
-        BOOL per_out = IsDlgButtonChecked(g_hwnd,ID_FMT_PERSEUS) ||
-                       (IsDlgButtonChecked(g_hwnd,ID_FMT_SAME) && fi.fmt==4);
+        BOOL per_out = IsFmtChecked(g_hwnd,ID_FMT_PERSEUS) ||
+                       (IsFmtChecked(g_hwnd,ID_FMT_SAME) && fi.fmt==4);
         /* Effective output sample rate — use DDC rate if DDC active */
         int bdc_out_sr = fi.sample_rate;
-        if(per_out && IsDlgButtonChecked(g_hwnd,ID_DDC_CHECK)){
+        if(per_out && IsBtnChecked(g_hwnd,ID_DDC_CHECK)){
             HWND hcb_bd = GetDlgItem(g_hwnd, ID_DDC_BW);
             int sel_bd = (int)SendMessageW(hcb_bd, CB_GETCURSEL, 0, 0);
             if(sel_bd >= 0){
@@ -3674,13 +3721,13 @@ static void update_format_controls(void)
                    ID_FMT_SDRUNO,ID_FMT_SDRCONNECT,ID_FMT_SDRSHARP,
                    ID_FMT_PERSEUS,ID_FMT_JAGUAR};
     for(int i=0;i<8;i++){
-        if(IsDlgButtonChecked(g_hwnd,fmt_ids[i]) &&
-           IsWindowEnabled(GetDlgItem(g_hwnd,fmt_ids[i]))){
+        HWND hf=GetDlgItem(g_hwnd,fmt_ids[i]);
+        if(hf && GetPropW(hf,L"chk") && IsWindowEnabled(hf)){
             any_checked=TRUE; break;
         }
     }
     if(!any_checked)
-        CheckRadioButton(g_hwnd,ID_FMT_SAME,ID_FMT_SDRSHARP,ID_FMT_SAME);
+        fmt_check(g_hwnd,ID_FMT_SAME);
 }
 
 
@@ -3700,14 +3747,14 @@ static void update_prediction(void)
         _snwprintf(label,MAX_PATH+64,L"Output: %s",fn?fn+1:outfile);
 
         /* Warn if Perseus or Jaguar output would exceed 4 GB */
-        BOOL per_jag = IsDlgButtonChecked(g_hwnd,ID_FMT_PERSEUS) ||
-                       IsDlgButtonChecked(g_hwnd,ID_FMT_JAGUAR)  ||
-                       (IsDlgButtonChecked(g_hwnd,ID_FMT_SAME) &&
+        BOOL per_jag = IsFmtChecked(g_hwnd,ID_FMT_PERSEUS) ||
+                       IsFmtChecked(g_hwnd,ID_FMT_JAGUAR)  ||
+                       (IsFmtChecked(g_hwnd,ID_FMT_SAME) &&
                         (g_fi_fmt==4||g_fi_fmt==5));
         if(per_jag && g_sample_rate > 0 && g_dur_secs > 0){
             /* Effective duration: trim mode narrows it */
             int eff_secs = g_dur_secs;
-            if(IsDlgButtonChecked(g_hwnd,ID_MODE_TRIM)){
+            if(IsBtnChecked(g_hwnd,ID_MODE_TRIM)){
                 wchar_t ss[16],es[16];
                 GetWindowTextW(GetDlgItem(g_hwnd,ID_START_EDIT),ss,16);
                 GetWindowTextW(GetDlgItem(g_hwnd,ID_END_EDIT),es,16);
@@ -3718,12 +3765,12 @@ static void update_prediction(void)
                 if(trim_secs>0 && trim_secs<eff_secs) eff_secs=trim_secs;
             }
             /* out_ch: DDC always produces single channel */
-            int out_ch = (!IsDlgButtonChecked(g_hwnd,ID_DDC_CHECK) &&
-                           IsDlgButtonChecked(g_hwnd,ID_CHAN_DUAL)) ? 4 : 2;
-            int out_bps = IsDlgButtonChecked(g_hwnd,ID_OUT_24BIT) ? 24 : 16;
+            int out_ch = (!IsBtnChecked(g_hwnd,ID_DDC_CHECK) &&
+                           IsBtnChecked(g_hwnd,ID_CHAN_DUAL)) ? 4 : 2;
+            int out_bps = IsBtnChecked(g_hwnd,ID_OUT_24BIT) ? 24 : 16;
             /* For Jaguar output use the output rate (1,600,000 or 2,000,000) not input rate */
             int est_sr = g_sample_rate;
-            if(IsDlgButtonChecked(g_hwnd,ID_FMT_JAGUAR) &&
+            if(IsFmtChecked(g_hwnd,ID_FMT_JAGUAR) &&
                g_sample_rate != 1600000 && g_sample_rate != 2000000)
                 est_sr = 1600000;
             uint64_t est_bytes = (uint64_t)eff_secs * (uint64_t)est_sr
@@ -3931,31 +3978,42 @@ static void draw_progress_bar(DRAWITEMSTRUCT *di)
     int w = r.right - r.left;
     int h = r.bottom - r.top;
 
-    /* Draw to a memory DC to avoid flicker */
     HDC mdc = CreateCompatibleDC(di->hDC);
     HBITMAP bmp = CreateCompatibleBitmap(di->hDC, w, h);
     HBITMAP old_bmp = (HBITMAP)SelectObject(mdc, bmp);
 
+    /* Background */
     RECT mr = {0, 0, w, h};
-
-    HBRUSH hbg = CreateSolidBrush(RGB(255,255,255));
+    HBRUSH hbg = GetSysColorBrush(COLOR_BTNFACE);
     FillRect(mdc, &mr, hbg);
-    DeleteObject(hbg);
 
-    int seg_w=8, gap=2, pitch=seg_w+gap;
+    /* LED segments — 8px wide, no gap, full height minus 2px top/bottom */
+    int seg_w=8, gap=0, pitch=seg_w+gap;
+    int seg_top=2, seg_bot=h-2;
     int n_segs=(w+gap)/pitch;
     int filled=(g_progress*n_segs+50)/100;
+
     for(int i=0;i<n_segs;i++){
         int x=i*pitch;
-        RECT sr={x, 1, x+seg_w, h-1};
-        HBRUSH hb=CreateSolidBrush(i<filled?CLR_SEG_ON:CLR_SEG_OFF);
-        FillRect(mdc,&sr,hb);
-        DeleteObject(hb);
+        if(i<filled){
+            /* Amber LED segments */
+            RECT top={x, seg_top,   x+seg_w, seg_top+(seg_bot-seg_top)/2};
+            RECT bot={x, top.bottom,x+seg_w, seg_bot};
+            HBRUSH hb1=CreateSolidBrush(RGB(255,180,0));   /* bright amber top */
+            HBRUSH hb2=CreateSolidBrush(RGB(200,120,0));   /* dimmer bottom */
+            FillRect(mdc,&top,hb1);
+            FillRect(mdc,&bot,hb2);
+            DeleteObject(hb1); DeleteObject(hb2);
+        } else {
+            /* Unlit LED — light grey */
+            RECT sr={x, seg_top, x+seg_w, seg_bot};
+            HBRUSH hb=CreateSolidBrush(RGB(200,205,210));
+            FillRect(mdc,&sr,hb);
+            DeleteObject(hb);
+        }
     }
 
-    /* Blit to screen in one shot */
     BitBlt(di->hDC, r.left, r.top, w, h, mdc, 0, 0, SRCCOPY);
-
     SelectObject(mdc, old_bmp);
     DeleteObject(bmp);
     DeleteDC(mdc);
@@ -3971,7 +4029,7 @@ static void draw_run_button(DRAWITEMSTRUCT *di)
     COLORREF bg, txt, border;
     const wchar_t *label;
     if(disabled){
-        bg=RGB(229,229,229); txt=RGB(160,160,160); border=RGB(180,180,180);
+        bg=GetSysColor(COLOR_BTNFACE); txt=GetSysColor(COLOR_GRAYTEXT); border=GetSysColor(COLOR_BTNSHADOW);
         label=L"Run";
     } else if(!g_running){
         bg=pressed?CLR_RUN_HOT:CLR_RUN_BG; txt=CLR_RUN_TEXT;
@@ -3995,7 +4053,6 @@ static void draw_run_button(DRAWITEMSTRUCT *di)
     SetTextColor(di->hDC,txt);
     if(g_font_bold) SelectObject(di->hDC,g_font_bold);
     DrawTextW(di->hDC,label,-1,&di->rcItem,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
-    if(di->itemState&ODS_FOCUS){ RECT fr=di->rcItem; InflateRect(&fr,-3,-3); DrawFocusRect(di->hDC,&fr); }
 }
 
 static void draw_cancel_button(DRAWITEMSTRUCT *di)
@@ -4003,11 +4060,11 @@ static void draw_cancel_button(DRAWITEMSTRUCT *di)
     BOOL pressed  = (di->itemState&ODS_SELECTED)!=0;
     BOOL disabled = (di->itemState&ODS_DISABLED)!=0;
     COLORREF bg, txt;
-    if(disabled){ bg=CLR_CANCEL_DIS_BG; txt=CLR_CANCEL_DIS_TEXT; }
+    if(disabled){ bg=GetSysColor(COLOR_BTNFACE); txt=GetSysColor(COLOR_GRAYTEXT); }
     else        { bg=pressed?CLR_CANCEL_HOT:CLR_CANCEL_BG; txt=CLR_RUN_TEXT; }
     HBRUSH hbr=CreateSolidBrush(bg);
     FillRect(di->hDC,&di->rcItem,hbr); DeleteObject(hbr);
-    HPEN hp=CreatePen(PS_SOLID,1,disabled?RGB(180,180,180):RGB(120,24,24));
+    HPEN hp=CreatePen(PS_SOLID,1,disabled?GetSysColor(COLOR_BTNSHADOW):RGB(140,30,30));
     HPEN op=(HPEN)SelectObject(di->hDC,hp);
     HBRUSH ob=(HBRUSH)SelectObject(di->hDC,GetStockObject(NULL_BRUSH));
     RECT r=di->rcItem; r.right--; r.bottom--;
@@ -4017,13 +4074,118 @@ static void draw_cancel_button(DRAWITEMSTRUCT *di)
     SetTextColor(di->hDC,txt);
     if(g_font_bold) SelectObject(di->hDC,g_font_bold);
     DrawTextW(di->hDC,L"Cancel",-1,&di->rcItem,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
-    if(di->itemState&ODS_FOCUS){ RECT fr=di->rcItem; InflateRect(&fr,-3,-3); DrawFocusRect(di->hDC,&fr); }
+}
+
+/* ------------------------------------------------------------------ */
+/*  Generic dark push button — owner-draw                             */
+/* ------------------------------------------------------------------ */
+static void draw_dark_button(DRAWITEMSTRUCT *di)
+{
+    BOOL disabled=(di->itemState&ODS_DISABLED)!=0;
+    BOOL pressed =(di->itemState&ODS_SELECTED)!=0;
+    BOOL hot     =(di->itemState&ODS_HOTLIGHT)!=0;
+    /* "checked" = stays green after click, stored as a window property */
+    BOOL checked =(GetPropW(di->hwndItem,L"chk")!=(HANDLE)0);
+
+    COLORREF bg, fg, border;
+    if(disabled){
+        bg=RGB(160,164,160); fg=RGB(210,210,210); border=RGB(130,134,130);
+    } else if(checked){
+        bg=pressed?RGB(35,100,55):RGB(50,130,70); fg=RGB(255,255,255); border=RGB(70,160,90);
+    } else if(pressed){
+        bg=RGB(35,100,55); fg=RGB(255,255,255); border=RGB(70,160,90);
+    } else if(hot){
+        bg=RGB(130,135,130); fg=RGB(255,255,255); border=RGB(100,104,100);
+    } else {
+        bg=RGB(110,115,110); fg=RGB(255,255,255); border=RGB(85,89,85);
+    }
+
+    HBRUSH hbr=CreateSolidBrush(bg);
+    FillRect(di->hDC,&di->rcItem,hbr); DeleteObject(hbr);
+
+    /* 1-px border */
+    HPEN hp=CreatePen(PS_SOLID,1,border);
+    HPEN op=(HPEN)SelectObject(di->hDC,hp);
+    HBRUSH ob=(HBRUSH)SelectObject(di->hDC,GetStockObject(NULL_BRUSH));
+    RECT r=di->rcItem; r.right--; r.bottom--;
+    Rectangle(di->hDC,r.left,r.top,r.right,r.bottom);
+    SelectObject(di->hDC,op); SelectObject(di->hDC,ob); DeleteObject(hp);
+
+    SetBkMode(di->hDC,TRANSPARENT);
+    SetTextColor(di->hDC,fg);
+    if(g_font) SelectObject(di->hDC,g_font);
+
+    /* Get button text */
+    wchar_t txt[128]={0};
+    GetWindowTextW(di->hwndItem,txt,128);
+    DrawTextW(di->hDC,txt,-1,&di->rcItem,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+
+}
+
+/* Set the "checked" property on one button and clear it on a list of siblings.
+   Also calls BM_SETCHECK so IsDlgButtonChecked() still works throughout the code. */
+/* Set one button checked (green) without a group — for checkboxes */
+/* Drop-in replacement for CheckRadioButton that also sets the green prop.
+   Iterates from id_first to id_last (must be contiguous IDs) and checks only id_check. */
+static void radio_check(HWND hwnd, int id_first, int id_last, int id_check)
+{
+    for(int id=id_first;id<=id_last;id++){
+        HWND h=GetDlgItem(hwnd,id);
+        if(!h) continue;
+        BOOL on=(id==id_check);
+        if(on) SetPropW(h,L"chk",(HANDLE)1);
+        else   RemovePropW(h,L"chk");
+        SendMessageW(h,BM_SETCHECK,on?BST_CHECKED:BST_UNCHECKED,0);
+        InvalidateRect(h,NULL,FALSE);
+    }
+}
+
+static void fmt_check(HWND hwnd, int id_check)
+{
+    static const int fmts[]={ID_FMT_SAME,ID_FMT_LINRAD,ID_FMT_WAVVIEWDX,
+        ID_FMT_SDRUNO,ID_FMT_SDRCONNECT,ID_FMT_SDRSHARP,ID_FMT_PERSEUS,ID_FMT_JAGUAR};
+    btn_check_group(hwnd,id_check,fmts,8);
+}
+
+/* BS_OWNERDRAW buttons ignore BM_SETCHECK, so IsDlgButtonChecked() always
+   returns 0 for them. Use GetPropW(L"chk") instead for all owner-drawn buttons. */
+static BOOL IsBtnChecked(HWND hwnd, int id)
+{
+    HWND h=GetDlgItem(hwnd,id);
+    return h && GetPropW(h,L"chk")!=NULL;
+}
+static BOOL IsFmtChecked(HWND hwnd, int id)
+{
+    return IsBtnChecked(hwnd,id);
+}
+
+static void btn_set_check(HWND hwnd, int id, BOOL on)
+{
+    HWND h=GetDlgItem(hwnd,id);
+    if(!h) return;
+    if(on) SetPropW(h,L"chk",(HANDLE)1);
+    else   RemovePropW(h,L"chk");
+    SendMessageW(h,BM_SETCHECK,on?BST_CHECKED:BST_UNCHECKED,0);
+    InvalidateRect(h,NULL,FALSE);
+}
+
+static void btn_check_group(HWND hwnd, int checked_id, const int *ids, int n)
+{
+    for(int i=0;i<n;i++){
+        HWND h=GetDlgItem(hwnd,ids[i]);
+        if(!h) continue;
+        BOOL on=(ids[i]==checked_id);
+        if(on) SetPropW(h,L"chk",(HANDLE)1);
+        else   RemovePropW(h,L"chk");
+        SendMessageW(h,BM_SETCHECK,on?BST_CHECKED:BST_UNCHECKED,0);
+        InvalidateRect(h,NULL,FALSE);
+    }
 }
 
 /* ------------------------------------------------------------------ */
 /*  Layout helpers                                                     */
 /* ------------------------------------------------------------------ */
-#define FH (-15)
+#define FH (-13)
 
 static HWND mk_static(HWND p,const wchar_t *t,int x,int y,int w,int h)
 { HWND hw=CreateWindowExW(0,L"STATIC",t,WS_CHILD|WS_VISIBLE|SS_LEFT,x,y,w,h,p,NULL,g_hinst,NULL);
@@ -4037,27 +4199,164 @@ static HWND mk_edit(HWND p,int id,int x,int y,int w,int h,BOOL multi,BOOL ro)
   SendMessageW(hw,WM_SETFONT,(WPARAM)(multi?g_font_mono:g_font),FALSE); return hw; }
 
 static HWND mk_btn(HWND p,int id,const wchar_t *t,int x,int y,int w,int h,DWORD extra)
-{ HWND hw=CreateWindowExW(0,L"BUTTON",t,WS_CHILD|WS_VISIBLE|WS_TABSTOP|extra,
-    x,y,w,h,p,(HMENU)(INT_PTR)id,g_hinst,NULL);
-  SendMessageW(hw,WM_SETFONT,(WPARAM)g_font,FALSE); return hw; }
+{
+    /* All push buttons are owner-drawn for consistent dark appearance.
+       Explicitly owner-draw callers (ID_RUN, ID_CANCEL) pass BS_OWNERDRAW directly. */
+    DWORD s = WS_CHILD|WS_VISIBLE|WS_TABSTOP;
+    if(extra & BS_OWNERDRAW)      s |= BS_OWNERDRAW;
+    else if(extra & BS_PUSHBUTTON) s |= BS_OWNERDRAW;  /* upgrade to owner-draw */
+    else                           s |= extra;           /* radio/check pass-through */
+    HWND hw=CreateWindowExW(0,L"BUTTON",t,s,x,y,w,h,p,(HMENU)(INT_PTR)id,g_hinst,NULL);
+    SendMessageW(hw,WM_SETFONT,(WPARAM)g_font,FALSE);
+    return hw;
+}
 
 
 
+
+/* Owner-draw radio button */
+static void draw_radio(DRAWITEMSTRUCT *di)
+{
+    HDC dc=di->hDC;
+    RECT r=di->rcItem;
+    BOOL checked=SendMessageW(di->hwndItem,BM_GETCHECK,0,0)==BST_CHECKED;
+    BOOL disabled=(di->itemState&ODS_DISABLED)!=0;
+    BOOL hot=(di->itemState&ODS_HOTLIGHT)!=0;
+
+    /* Background */
+    FillRect(dc,&r,GetSysColorBrush(COLOR_BTNFACE));
+
+    /* Circle: 13x13, vertically centred */
+    int cy=(r.top+r.bottom)/2;
+    int cx=r.left+7;
+    int cr2=6; /* radius */
+    RECT box={cx-cr2,cy-cr2,cx+cr2,cy+cr2};
+
+    /* Outer ring */
+    COLORREF border = hot ? CLR_ACCENT : (disabled ? CLR_SEP : CLR_ACCENT_DIM);
+    HPEN hp=CreatePen(PS_SOLID,1,border);
+    HPEN op=(HPEN)SelectObject(dc,hp);
+    HBRUSH ob=(HBRUSH)SelectObject(dc,GetStockObject(NULL_BRUSH));
+    Ellipse(dc,box.left,box.top,box.right,box.bottom);
+    SelectObject(dc,op); SelectObject(dc,ob); DeleteObject(hp);
+
+    /* Inner fill */
+    HPEN hp2=CreatePen(PS_NULL,0,0);
+    op=(HPEN)SelectObject(dc,hp2);
+    COLORREF dot_col = checked ? RGB(30,80,45) : CLR_EDIT_BG;
+    HBRUSH hfill=CreateSolidBrush(dot_col);
+    ob=(HBRUSH)SelectObject(dc,hfill);
+    if(checked){
+        int d=3;
+        Ellipse(dc,box.left+d,box.top+d,box.right-d,box.bottom-d);
+    }
+    SelectObject(dc,op); SelectObject(dc,ob);
+    DeleteObject(hp2); DeleteObject(hfill);
+
+    /* Label */
+    COLORREF txt=disabled?CLR_TEXT_DIM:(hot?CLR_ACCENT_HOT:CLR_TEXT);
+    SetTextColor(dc,txt);
+    SetBkMode(dc,TRANSPARENT);
+    if(g_font) SelectObject(dc,g_font);
+    RECT tr=r; tr.left=cx+cr2+5; tr.right-=2;
+    wchar_t buf[128]={0}; GetWindowTextW(di->hwndItem,buf,128);
+    DrawTextW(dc,buf,-1,&tr,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+}
+
+/* Owner-draw checkbox */
+static void draw_check(DRAWITEMSTRUCT *di)
+{
+    HDC dc=di->hDC;
+    RECT r=di->rcItem;
+    BOOL checked=SendMessageW(di->hwndItem,BM_GETCHECK,0,0)==BST_CHECKED;
+    BOOL disabled=(di->itemState&ODS_DISABLED)!=0;
+    BOOL hot=(di->itemState&ODS_HOTLIGHT)!=0;
+
+    FillRect(dc,&r,GetSysColorBrush(COLOR_BTNFACE));
+
+    int cy=(r.top+r.bottom)/2;
+    int bx=r.left+1, bw=12;
+    RECT box={bx,cy-6,bx+bw,cy+6};
+
+    /* Box border */
+    COLORREF border=hot?CLR_ACCENT:(disabled?CLR_SEP:CLR_ACCENT_DIM);
+    HPEN hp=CreatePen(PS_SOLID,1,border);
+    HPEN op=(HPEN)SelectObject(dc,hp);
+    HBRUSH hfill=CreateSolidBrush(CLR_EDIT_BG);
+    HBRUSH ob=(HBRUSH)SelectObject(dc,hfill);
+    Rectangle(dc,box.left,box.top,box.right,box.bottom);
+    SelectObject(dc,op); SelectObject(dc,ob);
+    DeleteObject(hp); DeleteObject(hfill);
+
+    /* Tick + green fill when checked */
+    if(checked){
+        HBRUSH hgreen=CreateSolidBrush(disabled?RGB(30,55,38):RGB(30,80,45));
+        FillRect(dc,&box,hgreen); DeleteObject(hgreen);
+        HPEN htick=CreatePen(PS_SOLID,2,RGB(255,255,255));
+        op=(HPEN)SelectObject(dc,htick);
+        MoveToEx(dc,box.left+2,cy,NULL);
+        LineTo(dc,box.left+5,cy+4);
+        LineTo(dc,box.right-2,box.top+2);
+        SelectObject(dc,op); DeleteObject(htick);
+    }
+
+    SetTextColor(dc,disabled?CLR_TEXT_DIM:(hot?CLR_ACCENT_HOT:CLR_TEXT));
+    SetBkMode(dc,TRANSPARENT);
+    if(g_font) SelectObject(dc,g_font);
+    RECT tr=r; tr.left=box.right+6;
+    wchar_t buf[128]={0}; GetWindowTextW(di->hwndItem,buf,128);
+    DrawTextW(dc,buf,-1,&tr,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+}
+
+/* Subclass proc for radio buttons and checkboxes — intercepts WM_PAINT
+   so we can dark-draw them while still using BS_AUTORADIOBUTTON/BS_AUTOCHECKBOX
+   for correct check-state management. */
+static LRESULT CALLBACK radio_subclass(HWND hw,UINT msg,WPARAM wp,LPARAM lp,
+                                        UINT_PTR uid,DWORD_PTR data)
+{
+    (void)uid; (void)data;
+    /* BM_SETCHECK/BM_GETCHECK via prop so IsDlgButtonChecked() works */
+    if(msg==BM_SETCHECK){
+        if(wp==BST_CHECKED) SetPropW(hw,L"chk",(HANDLE)1);
+        else                RemovePropW(hw,L"chk");
+        InvalidateRect(hw,NULL,FALSE);
+        return 0;
+    }
+    if(msg==BM_GETCHECK){
+        return GetPropW(hw,L"chk") ? BST_CHECKED : BST_UNCHECKED;
+    }
+    /* Drawing is handled by WM_DRAWITEM in the parent (BS_OWNERDRAW).
+       Just pass everything else through. */
+    return DefSubclassProc(hw,msg,wp,lp);
+}
 
 static HWND mk_radio(HWND p,int id,const wchar_t *t,int x,int y,int w,int h,BOOL first)
-{ DWORD s=WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTORADIOBUTTON|(first?WS_GROUP:0);
-  HWND hw=CreateWindowExW(0,L"BUTTON",t,s,x,y,w,h,p,(HMENU)(INT_PTR)id,g_hinst,NULL);
-  SendMessageW(hw,WM_SETFONT,(WPARAM)g_font,FALSE); return hw; }
+{ (void)first;
+  /* BS_OWNERDRAW for visual; subclass intercepts BM_SETCHECK/GETCHECK */
+  HWND hw=CreateWindowExW(0,L"BUTTON",t,WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW,
+      x,y,w,h,p,(HMENU)(INT_PTR)id,g_hinst,NULL);
+  SendMessageW(hw,WM_SETFONT,(WPARAM)g_font,FALSE);
+  SetWindowSubclass(hw,radio_subclass,1,0);
+  return hw; }
 
 static HWND mk_check(HWND p,int id,const wchar_t *t,int x,int y,int w,int h)
-{ HWND hw=CreateWindowExW(0,L"BUTTON",t,WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX|WS_GROUP,
-    x,y,w,h,p,(HMENU)(INT_PTR)id,g_hinst,NULL);
-  SendMessageW(hw,WM_SETFONT,(WPARAM)g_font,FALSE); return hw; }
+{ HWND hw=CreateWindowExW(0,L"BUTTON",t,WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW,
+      x,y,w,h,p,(HMENU)(INT_PTR)id,g_hinst,NULL);
+  SendMessageW(hw,WM_SETFONT,(WPARAM)g_font,FALSE);
+  SetWindowSubclass(hw,radio_subclass,1,0);
+  return hw; }
 
+/* Dark-theme section header: accent-coloured label + horizontal rule.
+   The 'h' parameter is accepted but ignored (kept for call-site compat). */
 static HWND mk_group(HWND p,const wchar_t *t,int x,int y,int w,int h)
-{ HWND hw=CreateWindowExW(0,L"BUTTON",t,WS_CHILD|WS_VISIBLE|BS_GROUPBOX,
-    x,y,w,h,p,NULL,g_hinst,NULL);
-  SendMessageW(hw,WM_SETFONT,(WPARAM)g_font,FALSE); return hw; }
+{
+    (void)h;
+    /* Section label coloured in accent; ID assigned by caller */
+    HWND hw=CreateWindowExW(0,L"STATIC",t,WS_CHILD|WS_VISIBLE|SS_LEFT,
+        x,y,w,18,p,NULL,g_hinst,NULL);
+    SendMessageW(hw,WM_SETFONT,(WPARAM)g_font,FALSE);
+    return hw;
+}
 
 /* ------------------------------------------------------------------ */
 /*  Create all controls                                               */
@@ -4290,11 +4589,11 @@ static void create_controls(HWND hwnd)
     g_font      =CreateFontW(FH,0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
     g_font_bold =CreateFontW(FH,0,0,0,FW_SEMIBOLD,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
     g_font_mono =CreateFontW(FH,0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,FIXED_PITCH,L"Consolas");
-    g_font_title=CreateFontW(-20,0,0,0,FW_LIGHT,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+    g_font_title=CreateFontW(-17,0,0,0,FW_LIGHT,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
 
     RECT cr; GetClientRect(hwnd,&cr);
     int W=cr.right; (void)cr.bottom;
-    int M=12, y=g_header_h+14;
+    int M=12, y=g_header_h+8;
 
     /* ── Input ── */
     { HWND hg=mk_group(hwnd,L"Input File",M,y,W-M*2,152); SetWindowLongW(hg,GWLP_ID,ID_INPUT_GROUP); }
@@ -4322,10 +4621,10 @@ static void create_controls(HWND hwnd)
 
     /* ── Output Folder ── */
     { HWND hg=mk_group(hwnd,L"Output Folder",M,y,W-M*2,50); SetWindowLongW(hg,GWLP_ID,ID_OUTFOLDER_GROUP); }
-    { HWND he=mk_edit(hwnd,ID_OUTFOLDER_EDIT,M+10,y+18,W-M*2-196,22,FALSE,FALSE);
+    { HWND he=mk_edit(hwnd,ID_OUTFOLDER_EDIT,M+10,y+22,W-M*2-196,22,FALSE,FALSE);
       SetWindowTextW(he,g_out_folder); }
-    mk_btn(hwnd,ID_OUTFOLDER_BROWSE,L"Browse...",W-M-184,y+18,72,22,BS_PUSHBUTTON);
-    mk_btn(hwnd,ID_OUTFOLDER_CLEAR, L"Same as input",W-M-108,y+18,106,22,BS_PUSHBUTTON);
+    mk_btn(hwnd,ID_OUTFOLDER_BROWSE,L"Browse...",W-M-184,y+22,72,22,BS_PUSHBUTTON);
+    mk_btn(hwnd,ID_OUTFOLDER_CLEAR, L"Same as input",W-M-108,y+22,106,22,BS_PUSHBUTTON);
     y+=58;
 
     /* ── Mode ── */
@@ -4342,14 +4641,14 @@ static void create_controls(HWND hwnd)
     /* ── Channel ── */
     { HWND hg=mk_group(hwnd,L"Channel",M,y,W-M*2,50); SetWindowLongW(hg,GWLP_ID,ID_CHAN_GROUP); }
     mk_radio(hwnd,ID_CHAN_DUAL,L"Dual (both tuners)",M+10, y+26,148,20,TRUE);
-    mk_radio(hwnd,ID_CHAN_CH1, L"Tuner A  (--ch1)",  M+174,y+26,130,20,FALSE);
-    mk_radio(hwnd,ID_CHAN_CH2, L"Tuner B  (--ch2)",  M+318,y+26,130,20,FALSE);
+    mk_radio(hwnd,ID_CHAN_CH1, L"Tuner A",  M+174,y+26,100,20,FALSE);
+    mk_radio(hwnd,ID_CHAN_CH2, L"Tuner B",  M+318,y+26,100,20,FALSE);
     y+=59;
 
     /* ── DDC ── */
     { HWND hg=mk_group(hwnd,L"DDC  (Digital Down-Conversion)",M,y,W-M*2,54); SetWindowLongW(hg,GWLP_ID,ID_DDC_GROUP); }
     { HWND hu=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|SS_LEFT,
-        M+230,y,260,20,hwnd,(HMENU)(UINT_PTR)ID_DDC_UNAVAIL,g_hinst,NULL);
+        M+230,y+2,260,16,hwnd,(HMENU)(UINT_PTR)ID_DDC_UNAVAIL,g_hinst,NULL);
       SendMessageW(hu,WM_SETFONT,(WPARAM)g_font,FALSE); }
     mk_check(hwnd,ID_DDC_CHECK,L"Enable",M+10,y+26,72,20);
     mk_static(hwnd,L"Centre:",M+92, y+28,52,16);
@@ -4368,22 +4667,22 @@ static void create_controls(HWND hwnd)
     { HWND hg=mk_group(hwnd,L"Output Format",M,y,W-M*2,94); SetWindowLongW(hg,GWLP_ID,ID_OUTFMT_GROUP); }
     /* 5 columns across W=820 client: x=20,188,356,524,692; w=152 */
     /* Row 1: Same as input | Linrad | SDRuno | Perseus | SDR# */
-    mk_radio(hwnd,ID_FMT_SAME,      L"Same as input", M+8,  y+20,152,20,TRUE);
-    mk_radio(hwnd,ID_FMT_LINRAD,    L"Linrad",         M+176,y+20,152,20,FALSE);
-    mk_radio(hwnd,ID_FMT_SDRUNO,    L"SDRuno",         M+344,y+20,152,20,FALSE);
-    mk_radio(hwnd,ID_FMT_PERSEUS,   L"Perseus",        M+512,y+20,152,20,FALSE);
-    mk_radio(hwnd,ID_FMT_SDRSHARP,  L"SDR#",           M+680,y+20,112,20,FALSE);
+    mk_radio(hwnd,ID_FMT_SAME,      L"Same as input", M+8,  y+22,152,20,TRUE);
+    mk_radio(hwnd,ID_FMT_LINRAD,    L"Linrad",         M+176,y+22,152,20,FALSE);
+    mk_radio(hwnd,ID_FMT_SDRUNO,    L"SDRuno",         M+344,y+22,152,20,FALSE);
+    mk_radio(hwnd,ID_FMT_PERSEUS,   L"Perseus",        M+512,y+22,152,20,FALSE);
+    mk_radio(hwnd,ID_FMT_SDRSHARP,  L"SDR#",           M+680,y+22,112,20,FALSE);
     /* Row 2: (gap) | WavViewDX | SDR Connect | Jaguar */
-    mk_radio(hwnd,ID_FMT_WAVVIEWDX, L"WavViewDX",      M+176,y+46,152,20,FALSE);
-    mk_radio(hwnd,ID_FMT_SDRCONNECT,L"SDR Connect",    M+344,y+46,152,20,FALSE);
-    mk_radio(hwnd,ID_FMT_JAGUAR,    L"Jaguar",         M+512,y+46,152,20,FALSE);
+    mk_radio(hwnd,ID_FMT_WAVVIEWDX, L"WavViewDX",      M+176,y+48,152,20,FALSE);
+    mk_radio(hwnd,ID_FMT_SDRCONNECT,L"SDR Connect",    M+344,y+48,152,20,FALSE);
+    mk_radio(hwnd,ID_FMT_JAGUAR,    L"Jaguar",         M+512,y+48,152,20,FALSE);
     /* Bit depth row — only visible for Perseus output */
     { HWND hl=CreateWindowExW(0,L"STATIC",L"Bit depth:",WS_CHILD|SS_LEFT,
-        M+8,y+72,74,20,hwnd,(HMENU)(UINT_PTR)ID_BIT_LABEL,g_hinst,NULL);
+        M+8,y+74,74,20,hwnd,(HMENU)(UINT_PTR)ID_BIT_LABEL,g_hinst,NULL);
       SendMessageW(hl,WM_SETFONT,(WPARAM)g_font,FALSE); }
     ShowWindow(GetDlgItem(hwnd,ID_BIT_LABEL),SW_HIDE);
-    mk_radio(hwnd,ID_OUT_16BIT,L"16-bit",M+84, y+72,60,20,TRUE);
-    mk_radio(hwnd,ID_OUT_24BIT,L"24-bit",M+150,y+72,60,20,FALSE);
+    mk_radio(hwnd,ID_OUT_16BIT,L"16-bit",M+84, y+74,60,20,TRUE);
+    mk_radio(hwnd,ID_OUT_24BIT,L"24-bit",M+150,y+74,60,20,FALSE);
     ShowWindow(GetDlgItem(hwnd,ID_OUT_16BIT),SW_HIDE);
     ShowWindow(GetDlgItem(hwnd,ID_OUT_24BIT),SW_HIDE);
     y+=103;
@@ -4413,21 +4712,21 @@ static void create_controls(HWND hwnd)
     /* ── Buttons row — Run/Cancel/Clear + Batch controls ── */
     mk_btn(hwnd,ID_ADD_BATCH,   L"Add to Batch", M,      y,96,28,BS_PUSHBUTTON);
     mk_btn(hwnd,ID_SHOW_QUEUE,  L"Show Queue",   M+104,  y,90,28,BS_PUSHBUTTON);
-    mk_btn(hwnd,ID_RUN,    L"Run",       W-M-256,y,78,28,BS_OWNERDRAW);
-    mk_btn(hwnd,ID_CANCEL, L"Cancel",    W-M-170,y,78,28,BS_OWNERDRAW);
-    mk_btn(hwnd,ID_CLEAR,  L"Show Log",  W-M-84, y,78,28,BS_PUSHBUTTON);
+    mk_btn(hwnd,ID_CLEAR,  L"Show Log",  M+202,  y,78,28,BS_PUSHBUTTON);
+    mk_btn(hwnd,ID_RUN,    L"Run",       W-M-170,y,78,28,BS_OWNERDRAW);
+    mk_btn(hwnd,ID_CANCEL, L"Cancel",    W-M-84, y,78,28,BS_OWNERDRAW);
 
     /* ── Initial state ── */
-    CheckRadioButton(hwnd,ID_MODE_FULL,ID_MODE_TRIM,ID_MODE_FULL);
+    radio_check(hwnd,ID_MODE_FULL,ID_MODE_TRIM,ID_MODE_FULL);
     EnableWindow(GetDlgItem(hwnd,ID_START_EDIT),FALSE);
     EnableWindow(GetDlgItem(hwnd,ID_END_EDIT),  FALSE);
-    CheckRadioButton(hwnd,ID_CHAN_DUAL,ID_CHAN_CH2,ID_CHAN_DUAL);
-    CheckRadioButton(hwnd,ID_FMT_SAME,ID_FMT_SDRSHARP,ID_FMT_SAME);
+    radio_check(hwnd,ID_CHAN_DUAL,ID_CHAN_CH2,ID_CHAN_DUAL);
+    fmt_check(hwnd,ID_FMT_SAME);
     EnableWindow(GetDlgItem(hwnd,ID_DDC_CENTRE),FALSE);
     EnableWindow(GetDlgItem(hwnd,ID_DDC_BW),    FALSE);
     EnableWindow(GetDlgItem(hwnd,ID_CANCEL),    FALSE);
 
-    /* Header panel — created LAST so it has highest z-order */
+    /* Header banner — created LAST so it has highest z-order */
     CreateWindowExW(0,L"BUTTON",L"",WS_CHILD|WS_VISIBLE|BS_OWNERDRAW,
         0,0,W,g_header_h,hwnd,(HMENU)(INT_PTR)ID_HEADER_PANEL,g_hinst,NULL);
 }
@@ -4631,21 +4930,24 @@ static LRESULT CALLBACK batch_wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
                 if(idx>=0 && idx<g_job_count){
                     const wchar_t *st=g_jobs[idx].status;
                     if(wcscmp(st,L"Done")==0){
-                        cd->clrTextBk=RGB(220,245,220);
-                        cd->clrText=RGB(0,120,0);
+                        cd->clrTextBk=RGB(220,245,225);
+                        cd->clrText=RGB(0,100,30);
                     } else if(wcscmp(st,L"Running")==0){
                         cd->clrTextBk=RGB(220,235,255);
                         cd->clrText=RGB(0,70,180);
                     } else if(wcscmp(st,L"Pending")==0){
-                        cd->clrTextBk=RGB(255,250,220);
-                        cd->clrText=RGB(140,90,0);
+                        cd->clrTextBk=GetSysColor(COLOR_WINDOW);
+                        cd->clrText=RGB(140,100,0);
                     } else if(wcscmp(st,L"Skipped")==0){
-                        cd->clrTextBk=RGB(235,235,235);
-                        cd->clrText=RGB(100,100,100);
+                        cd->clrTextBk=GetSysColor(COLOR_WINDOW);
+                        cd->clrText=GetSysColor(COLOR_GRAYTEXT);
                     } else if(wcscmp(st,L"Failed")==0||
                                wcscmp(st,L"Cancelled")==0){
-                        cd->clrTextBk=RGB(255,225,225);
+                        cd->clrTextBk=RGB(255,230,230);
                         cd->clrText=RGB(180,0,0);
+                    } else {
+                        cd->clrTextBk=GetSysColor(COLOR_WINDOW);
+                        cd->clrText=GetSysColor(COLOR_WINDOWTEXT);
                     }
                 }
                 return CDRF_NEWFONT;
@@ -4681,16 +4983,25 @@ static LRESULT CALLBACK batch_wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
         if(di->CtlID==ID_RUN_BATCH){
             BOOL en=IsWindowEnabled(di->hwndItem);
             BOOL hot=(di->itemState&ODS_HOTLIGHT)!=0;
-            COLORREF bg = en ? (hot ? CLR_RUN_HOT : CLR_RUN_BG) : RGB(180,180,180);
-            COLORREF fg = en ? CLR_RUN_TEXT : RGB(100,100,100);
+            BOOL pressed=(di->itemState&ODS_SELECTED)!=0;
+            COLORREF bg = en ? (pressed?CLR_RUN_HOT:(hot?RGB(0,185,118):CLR_RUN_BG))
+                             : GetSysColor(COLOR_BTNFACE);
+            COLORREF fg = en ? CLR_RUN_TEXT : GetSysColor(COLOR_GRAYTEXT);
             HBRUSH hbr=CreateSolidBrush(bg);
-            FillRect(di->hDC,&di->rcItem,hbr);
-            DeleteObject(hbr);
+            FillRect(di->hDC,&di->rcItem,hbr); DeleteObject(hbr);
+            HPEN hp=CreatePen(PS_SOLID,1,en?RGB(0,120,70):GetSysColor(COLOR_BTNSHADOW));
+            HPEN op=(HPEN)SelectObject(di->hDC,hp);
+            HBRUSH ob=(HBRUSH)SelectObject(di->hDC,GetStockObject(NULL_BRUSH));
+            RECT rb=di->rcItem; rb.right--; rb.bottom--;
+            Rectangle(di->hDC,rb.left,rb.top,rb.right,rb.bottom);
+            SelectObject(di->hDC,op); SelectObject(di->hDC,ob); DeleteObject(hp);
             SetTextColor(di->hDC,fg);
             SetBkMode(di->hDC,TRANSPARENT);
-            if(g_font) SelectObject(di->hDC,g_font_bold?g_font_bold:g_font);
+            if(g_font_bold) SelectObject(di->hDC,g_font_bold);
             DrawTextW(di->hDC,L"Run Batch",-1,&di->rcItem,
                 DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+        } else {
+            draw_dark_button(di);
         }
         return TRUE;}
 
@@ -4718,6 +5029,10 @@ static LRESULT CALLBACK log_wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
     case WM_COMMAND:
         if(LOWORD(wp)==ID_CLEAR) log_clear();
         return 0;
+    case WM_DRAWITEM:{
+        DRAWITEMSTRUCT *di=(DRAWITEMSTRUCT*)lp;
+        if(di->CtlType==ODT_BUTTON){ draw_dark_button(di); return TRUE; }
+        break;}
     case WM_CLOSE:
         ShowWindow(hwnd,SW_HIDE);
         return 0;
@@ -4754,9 +5069,9 @@ static void show_log_window(void)
             SendMessageW(he,EM_LINESCROLL,0,lines);
         }
 
-        /* Clear button */
+        /* Clear button — owner-draw for dark theme */
         HWND hc=CreateWindowExW(0,L"BUTTON",L"Clear Log",
-            WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,
+            WS_CHILD|WS_VISIBLE|BS_OWNERDRAW,
             8,358,90,26,g_hwnd_log,(HMENU)(INT_PTR)ID_CLEAR,g_hinst,NULL);
         SendMessageW(hc,WM_SETFONT,(WPARAM)g_font,FALSE);
 
@@ -4781,7 +5096,8 @@ static void show_batch_window(void)
             wc.hCursor=LoadCursorW(NULL,IDC_ARROW);
             wc.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);
             wc.lpszClassName=L"SDRTrimBatchWnd";
-            wc.hIcon=LoadIconW(NULL,IDI_APPLICATION);
+            wc.hIcon=(HICON)LoadImageW(g_hinst,MAKEINTRESOURCEW(IDI_APPICON),IMAGE_ICON,
+                         GetSystemMetrics(SM_CXICON),GetSystemMetrics(SM_CYICON),LR_DEFAULTCOLOR);
             RegisterClassExW(&wc);
             reg=TRUE;
         }
@@ -4811,8 +5127,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
 
     case WM_CREATE:
         g_hwnd=hwnd;
-        g_hbr_bg    =CreateSolidBrush(CLR_BG);
-        g_hbr_header=CreateSolidBrush(CLR_HEADER_BG);
+        /* Warm stone — neutral, works with blue banner and green buttons */
+        g_hbr_bg=CreateSolidBrush(RGB(215,208,198));
         return 0;
 
 
@@ -4831,38 +5147,26 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
         FillRect(dc,&r,g_hbr_bg);
         return 1;}
 
-    case WM_CTLCOLOREDIT:
-        SetBkColor((HDC)wp,RGB(255,255,255));
-        return (LRESULT)GetStockObject(WHITE_BRUSH);
-
-    case WM_CTLCOLORLISTBOX:
-        SetBkColor((HDC)wp,RGB(255,255,255));
-        SetTextColor((HDC)wp,RGB(0,0,0));
-        return (LRESULT)GetStockObject(WHITE_BRUSH);
-
     case WM_CTLCOLORSTATIC:{
-        wchar_t cls[16]; GetClassNameW((HWND)lp,cls,16);
-        if(_wcsicmp(cls,L"EDIT")==0){
-            SetBkColor((HDC)wp,RGB(240,240,240));
-            return (LRESULT)GetStockObject(LTGRAY_BRUSH);
-        }
+        /* Warn colours for special statics; all others paint on tinted bg */
         if((HWND)lp==GetDlgItem(hwnd,ID_DDC_UNAVAIL)){
-            SetTextColor((HDC)wp,RGB(196,43,43));
-            SetBkColor((HDC)wp,CLR_BG);
+            SetTextColor((HDC)wp,RGB(200,0,0));
+            SetBkColor((HDC)wp,RGB(215,208,198));
             return (LRESULT)g_hbr_bg;
         }
-        if((HWND)lp==GetDlgItem(hwnd,ID_OUTFILE_STATIC) && g_outfile_warn){
-            SetTextColor((HDC)wp,RGB(140,90,0)); /* amber for split info */
-            SetBkColor((HDC)wp,CLR_BG);
+        if((HWND)lp==GetDlgItem(hwnd,ID_OUTFILE_STATIC)){
+            if(g_outfile_warn) SetTextColor((HDC)wp,RGB(180,100,0));
+            else               SetTextColor((HDC)wp,GetSysColor(COLOR_WINDOWTEXT));
+            SetBkColor((HDC)wp,RGB(215,208,198));
             return (LRESULT)g_hbr_bg;
         }
-        SetBkColor((HDC)wp,CLR_BG);
+        SetBkColor((HDC)wp,RGB(215,208,198));
+        SetTextColor((HDC)wp,GetSysColor(COLOR_WINDOWTEXT));
         return (LRESULT)g_hbr_bg;}
 
     case WM_CTLCOLORBTN:
-        if((HWND)lp==GetDlgItem(hwnd,ID_RUN))    return (LRESULT)NULL;
-        if((HWND)lp==GetDlgItem(hwnd,ID_CANCEL)) return (LRESULT)NULL;
-        SetBkColor((HDC)wp,CLR_BG);
+        /* Owner-draw buttons need a matching bg for edges */
+        SetBkColor((HDC)wp,RGB(215,208,198));
         return (LRESULT)g_hbr_bg;
 
     case WM_DRAWITEM:{
@@ -4872,17 +5176,35 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
         if(di->CtlID==ID_PROGRESS){ draw_progress_bar(di); return TRUE; }
 
         if(di->CtlID==ID_HEADER_PANEL){
-            FillRect(di->hDC,&di->rcItem,g_hbr_header);
+            /* Blue banner */
+            HBRUSH hbanner=CreateSolidBrush(RGB(25,70,130));
+            FillRect(di->hDC,&di->rcItem,hbanner); DeleteObject(hbanner);
+            /* Darker bottom edge */
+            RECT lb={0,di->rcItem.bottom-2,di->rcItem.right,di->rcItem.bottom};
+            HBRUSH hlb=CreateSolidBrush(RGB(15,45,95));
+            FillRect(di->hDC,&lb,hlb); DeleteObject(hlb);
             SetBkMode(di->hDC,TRANSPARENT);
-            SetTextColor(di->hDC,CLR_HEADER_TEXT);
+            /* Title — white, large font */
+            SetTextColor(di->hDC,RGB(255,255,255));
             if(g_font_title) SelectObject(di->hDC,g_font_title);
             RECT tr=di->rcItem; tr.left+=14;
-            DrawTextW(di->hDC,L"SDR Trim  v1.7.2",-1,&tr,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
-            /* Name on right — use normal font, slightly smaller */
+            DrawTextW(di->hDC,L"SDR Trim",-1,&tr,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+            /* Measure title width to position version beside it */
+            SIZE sz={0};
+            GetTextExtentPoint32W(di->hDC,L"SDR Trim",8,&sz);
+            /* Version — normal font, light blue, vertically centred same as title */
             if(g_font) SelectObject(di->hDC,g_font);
-            RECT nr=di->rcItem; nr.right-=14;
+            SetTextColor(di->hDC,RGB(160,210,240));
+            RECT vr=di->rcItem; vr.left+=14+sz.cx+10;
+            DrawTextW(di->hDC,L"v1.7.2",-1,&vr,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+            /* github right-aligned, light blue */
+            RECT nr=di->rcItem; nr.right-=12;
             DrawTextW(di->hDC,L"github.com/45south",-1,&nr,DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
             return TRUE;
+        }
+
+        if(di->CtlType==ODT_BUTTON){
+            draw_dark_button(di); return TRUE;
         }
         break;}
 
@@ -4963,27 +5285,24 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
             break;
         }
         case ID_MODE_FULL:
-            EnableWindow(GetDlgItem(hwnd,ID_START_EDIT),FALSE);
-            EnableWindow(GetDlgItem(hwnd,ID_END_EDIT),  FALSE);
-            update_format_controls(); update_prediction(); break;
         case ID_MODE_TRIM:
-            EnableWindow(GetDlgItem(hwnd,ID_START_EDIT),TRUE);
-            EnableWindow(GetDlgItem(hwnd,ID_END_EDIT),  TRUE);
-            SetFocus(GetDlgItem(hwnd,ID_START_EDIT));
+            { static const int g[]={ID_MODE_FULL,ID_MODE_TRIM};
+              btn_check_group(hwnd,LOWORD(wp),g,2); }
+            EnableWindow(GetDlgItem(hwnd,ID_START_EDIT),LOWORD(wp)==ID_MODE_TRIM);
+            EnableWindow(GetDlgItem(hwnd,ID_END_EDIT),  LOWORD(wp)==ID_MODE_TRIM);
+            if(LOWORD(wp)==ID_MODE_TRIM) SetFocus(GetDlgItem(hwnd,ID_START_EDIT));
             update_format_controls(); update_prediction(); break;
         case ID_CHAN_DUAL: case ID_CHAN_CH1: case ID_CHAN_CH2:
+            { static const int g[]={ID_CHAN_DUAL,ID_CHAN_CH1,ID_CHAN_CH2};
+              btn_check_group(hwnd,LOWORD(wp),g,3); }
             update_channel_controls(); update_format_controls(); update_prediction(); break;
         case ID_FMT_SAME: case ID_FMT_LINRAD: case ID_FMT_WAVVIEWDX:
         case ID_FMT_SDRUNO: case ID_FMT_SDRCONNECT: case ID_FMT_SDRSHARP:
         case ID_FMT_PERSEUS: case ID_FMT_JAGUAR:
-            /* Manually enforce mutual exclusion across full format group */
-            { int fmts[]={ID_FMT_SAME,ID_FMT_LINRAD,ID_FMT_WAVVIEWDX,
+            { static const int fmts[]={ID_FMT_SAME,ID_FMT_LINRAD,ID_FMT_WAVVIEWDX,
                            ID_FMT_SDRUNO,ID_FMT_SDRCONNECT,ID_FMT_SDRSHARP,
                            ID_FMT_PERSEUS,ID_FMT_JAGUAR};
-              for(int fi=0;fi<8;fi++)
-                  SendDlgItemMessageW(hwnd,fmts[fi],BM_SETCHECK,
-                      fmts[fi]==LOWORD(wp)?BST_CHECKED:BST_UNCHECKED,0);
-            }
+              btn_check_group(hwnd,LOWORD(wp),fmts,8); }
             update_format_controls();
             /* Set default bit depth AFTER update_format_controls so it isn't overridden */
             if(LOWORD(wp)==ID_FMT_PERSEUS){
@@ -4991,7 +5310,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
                   GetWindowTextW(GetDlgItem(hwnd,ID_INPUT_EDIT),inp_bd,MAX_PATH);
                   int in_bps_bd=16; int out_sr_bd=g_sample_rate;
                   if(inp_bd[0] && probe_file(inp_bd,&fi_bd)) in_bps_bd=fi_bd.bits_per_sample;
-                  if(IsDlgButtonChecked(hwnd,ID_DDC_CHECK)){
+                  if(IsBtnChecked(hwnd,ID_DDC_CHECK)){
                       HWND hcb_c=GetDlgItem(hwnd,ID_DDC_BW);
                       int sel_c=(int)SendMessageW(hcb_c,CB_GETCURSEL,0,0);
                       if(sel_c>=0){ int D_c=(int)SendMessageW(hcb_c,CB_GETITEMDATA,(WPARAM)sel_c,0);
@@ -5000,15 +5319,25 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
                   update_24bit_control(out_sr_bd, in_bps_bd, TRUE, TRUE); }
             }
             update_prediction(); break;
+        case ID_OUT_16BIT: case ID_OUT_24BIT:
+            { static const int g[]={ID_OUT_16BIT,ID_OUT_24BIT};
+              btn_check_group(hwnd,LOWORD(wp),g,2); }
+            update_prediction(); break;
+
         case ID_DDC_CHECK:{
-            BOOL en=IsDlgButtonChecked(hwnd,ID_DDC_CHECK);
+            HWND hchk=GetDlgItem(hwnd,ID_DDC_CHECK);
+            BOOL en=(GetPropW(hchk,L"chk")==(HANDLE)0); /* toggle */
+            if(en) SetPropW(hchk,L"chk",(HANDLE)1);
+            else   RemovePropW(hchk,L"chk");
+            SendMessageW(hchk,BM_SETCHECK,en?BST_CHECKED:BST_UNCHECKED,0);
+            InvalidateRect(hchk,NULL,FALSE);
             EnableWindow(GetDlgItem(hwnd,ID_DDC_CENTRE),en);
             EnableWindow(GetDlgItem(hwnd,ID_DDC_BW),    en);
         if(en){
             int efmt=g_fi_fmt; /* use last known input fmt */
-            if(IsDlgButtonChecked(hwnd,ID_FMT_PERSEUS)) efmt=4;
-            else if(IsDlgButtonChecked(hwnd,ID_FMT_JAGUAR)) efmt=5;
-            else if(!IsDlgButtonChecked(hwnd,ID_FMT_SAME)) efmt=-1;
+            if(IsFmtChecked(hwnd,ID_FMT_PERSEUS)) efmt=4;
+            else if(IsFmtChecked(hwnd,ID_FMT_JAGUAR)) efmt=5;
+            else if(!IsFmtChecked(hwnd,ID_FMT_SAME)) efmt=-1;
             populate_bw_dropdown(hwnd, g_sample_rate, efmt);
         }
             update_format_controls(); update_prediction(); break;}
@@ -5354,12 +5683,11 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
           ini_wi(L"W",L"cy",wr.bottom-wr.top);
           ini_wi(L"W",L"x", wr.left);
           ini_wi(L"W",L"y", wr.top); }
+        if(g_hbr_bg)     DeleteObject(g_hbr_bg);
         if(g_font)       DeleteObject(g_font);
         if(g_font_bold)  DeleteObject(g_font_bold);
         if(g_font_mono)  DeleteObject(g_font_mono);
         if(g_font_title) DeleteObject(g_font_title);
-        if(g_hbr_bg)     DeleteObject(g_hbr_bg);
-        if(g_hbr_header) DeleteObject(g_hbr_header);
         PostQuitMessage(0);
         return 0;
     }
@@ -5378,24 +5706,6 @@ int WINAPI wWinMain(HINSTANCE hi,HINSTANCE hp,LPWSTR lp,int ns)
 
     SetProcessDPIAware();
 
-    /* Force light mode for the whole app so the common file dialog and
-       other system UI stay light even when Windows dark mode is on.
-       SetPreferredAppMode(ForcedLight=1) is ordinal 135 in uxtheme.dll
-       (Windows 10 1903+). Load dynamically so we don't break on older OS. */
-    {
-        HMODULE hux = LoadLibraryW(L"uxtheme.dll");
-        if(hux){
-            typedef int (WINAPI *PFNSPAM)(int);
-            PFNSPAM fn = (PFNSPAM)(void*)GetProcAddress(hux,(LPCSTR)(INT_PTR)135);
-            if(fn) fn(1); /* 1 = ForcedLight */
-            /* FlushMenuThemes() at ordinal 136 applies it immediately */
-            typedef void (WINAPI *PFNFMT)(void);
-            PFNFMT fmf = (PFNFMT)(void*)GetProcAddress(hux,(LPCSTR)(INT_PTR)136);
-            if(fmf) fmf();
-            FreeLibrary(hux);
-        }
-    }
-
     INITCOMMONCONTROLSEX icc={sizeof(icc),
         ICC_STANDARD_CLASSES|ICC_WIN95_CLASSES|ICC_LISTVIEW_CLASSES|ICC_BAR_CLASSES};
     InitCommonControlsEx(&icc);
@@ -5403,9 +5713,12 @@ int WINAPI wWinMain(HINSTANCE hi,HINSTANCE hp,LPWSTR lp,int ns)
     WNDCLASSEXW wc; ZeroMemory(&wc,sizeof(wc));
     wc.cbSize=sizeof(wc); wc.style=CS_HREDRAW|CS_VREDRAW;
     wc.lpfnWndProc=wnd_proc; wc.hInstance=hi;
-    wc.hIcon=LoadIconW(NULL,IDI_APPLICATION);
+    wc.hIcon   = LoadIconW(hi, MAKEINTRESOURCEW(IDI_APPICON));
+    wc.hIconSm = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
+                     GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
+                     LR_DEFAULTCOLOR);
     wc.hCursor=LoadCursorW(NULL,IDC_ARROW);
-    wc.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);
+    wc.hbrBackground=NULL;  /* tinted bg painted in WM_ERASEBKGND */
     wc.lpszClassName=L"SDRTrimGUI";
     RegisterClassExW(&wc);
 
@@ -5429,6 +5742,13 @@ int WINAPI wWinMain(HINSTANCE hi,HINSTANCE hp,LPWSTR lp,int ns)
     HWND hwnd=CreateWindowExW(WS_EX_ACCEPTFILES,L"SDRTrimGUI",L"SDR Trim",
         WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
         sx,sy,ww,wh,NULL,NULL,hi,NULL);
+    /* Explicitly set icons so title bar and taskbar both show them */
+    SendMessageW(hwnd, WM_SETICON, ICON_BIG,
+        (LPARAM)LoadIconW(hi, MAKEINTRESOURCEW(IDI_APPICON)));
+    SendMessageW(hwnd, WM_SETICON, ICON_SMALL,
+        (LPARAM)LoadImageW(hi, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR));
 
     /* Ensure window fits on screen vertically */
     { RECT wr; GetWindowRect(hwnd,&wr);

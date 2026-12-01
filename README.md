@@ -61,4 +61,3 @@ Output sample rates supported by DDC depend on the input sample rate and the dec
 ## License
 
 See [LICENSE](LICENSE) for terms.
-

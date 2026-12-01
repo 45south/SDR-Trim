@@ -2,7 +2,7 @@
 
 #include <windows.h>
 
-IDI_APPICON ICON "sdrtrim.ico"
+201 ICON "sdrtrim.ico"
 
 #define RT_MANIFEST  24
 #define CREATEPROCESS_MANIFEST_RESOURCE_ID  1
