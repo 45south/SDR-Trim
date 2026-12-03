@@ -74,7 +74,7 @@
 #define ID_REC_INFO         127
 #define ID_SR_INFO          128
 #define ID_SEQ_ADD          129
-#define SEQ_MAX             64   /* max files in sequence */
+#define SEQ_MAX             256  /* max files in sequence */
 #define ID_SEQ_LIST         134
 #define ID_SEQ_REMOVE       135
 #define ID_SEQ_AUTO         150  /* Auto-detect sequence button */
@@ -143,6 +143,17 @@ static void proc_log(const char *fmt, ...)
 static void proc_perror(const char *msg)
 {
     proc_log("%s: %s\n", msg, strerror(errno));
+}
+
+/* Like proc_log but prepends a wall-clock timestamp [HH:MM:SS] */
+static void proc_log_ts(const char *fmt, ...)
+{
+    SYSTEMTIME st; GetLocalTime(&st);
+    char buf[1024];
+    va_list ap; va_start(ap,fmt); vsnprintf(buf,sizeof(buf),fmt,ap); va_end(ap);
+    char line[1200];
+    snprintf(line,sizeof(line),"[%02d:%02d:%02d] %s",st.wHour,st.wMinute,st.wSecond,buf);
+    proc_log("%s",line);
 }
 
 /* ================================================================== */
@@ -1290,6 +1301,7 @@ typedef struct {
     int      in_ch;         /* channels per frame */
     int      sample_rate;   /* samples per second */
     int      bytes_per_samp;/* 2=int16, 3=int24 */
+    int      last_logged;   /* last file index we logged a transition for */
 } SeqReader;
 
 /* Read exactly n_frames frames from the sequence, spanning files as needed.
@@ -1302,8 +1314,21 @@ static size_t seq_read_frames(SeqReader *sr, int16_t *buf, size_t n_frames)
     while(total < n_frames && sr->cur < sr->count){
         if(!sr->fp){
             sr->fp = _wfopen(sr->paths[sr->cur], L"rb");
-            if(!sr->fp){ sr->cur++; continue; }
+            if(!sr->fp){
+                proc_log("Warning: cannot open seq file %d: %ls\n",
+                         sr->cur+1, sr->paths[sr->cur]);
+                sr->cur++; continue;
+            }
             file_seek(sr->fp, sr->data_offset, SEEK_SET);
+        }
+        /* Log when we move to a new file */
+        if(sr->cur != sr->last_logged){
+            const wchar_t *fn = sr->paths[sr->cur];
+            const wchar_t *p  = fn;
+            for(const wchar_t *q=fn; *q; q++)
+                if(*q==L'\\'||*q==L'/') p=q+1;
+            proc_log_ts("File %d/%d: %ls\n", sr->cur+1, sr->count, p);
+            sr->last_logged = sr->cur;
         }
         size_t want = n_frames - total;
         int    spf  = sr->in_ch;   /* samples per frame */
@@ -2327,7 +2352,8 @@ static int sdr_process_args(int argc, char *argv[])
             }
         }
     }
-    proc_log("Output file : %s\n\n",outpath);
+    proc_log("Output file : %s\n",outpath);
+    proc_log_ts("Starting.\n");
 
     /* ── Build SeqReader from main input + any --seq files ── */
     /* Rebuild g_seq_paths from --seq arguments in argv so batch jobs use
@@ -2348,19 +2374,20 @@ static int sdr_process_args(int argc, char *argv[])
     /* inpath is char* - convert to wchar_t */
     MultiByteToWideChar(CP_UTF8,0,inpath,-1,sr.paths[0],MAX_PATH);
     sr.count=1; sr.in_ch=rec.num_channels; sr.sample_rate=rec.sample_rate;
-    sr.data_offset=rec.data_offset; sr.cur=0; sr.fp=NULL;
+    sr.data_offset=rec.data_offset; sr.cur=0; sr.fp=NULL; sr.last_logged=-1;
     sr.bytes_per_samp = (rec.bits_per_sample>0) ? (rec.bits_per_sample/8) : 2;
     /* Add sequence files from g_seq_paths (now populated from argv --seq) */
     for(int si=0;si<g_seq_count && sr.count<SEQ_MAX;si++){
         wcsncpy(sr.paths[sr.count],g_seq_paths[si],MAX_PATH-1);
-        proc_log("Adding seq: '%ls'\n", sr.paths[sr.count]);
         sr.count++;
     }
-    proc_log("Sequence    : %d file(s)\n",sr.count);
+    if(sr.count > 1)
+        proc_log("Sequence    : %d files\n", sr.count);
     /* Total frames across all files in sequence */
     uint64_t file_frames[SEQ_MAX]={0};
     file_frames[0] = total_frames_in_file; /* main file */
     uint64_t seq_total_frames = file_frames[0];
+    int seq_open_errors = 0;
     for(int si=1;si<sr.count;si++){
         /* Use same data_offset as first file (same format/header size) */
         FILE *sf=_wfopen(sr.paths[si],L"rb");
@@ -2370,11 +2397,13 @@ static int sdr_process_args(int argc, char *argv[])
             int64_t db=fsz-rec.data_offset;
             if(db>0) file_frames[si]=(uint64_t)db/((uint64_t)rec.num_channels*(uint64_t)bytes_per_samp);
         } else {
-            proc_log("Seq file %d : _wfopen failed errno=%d path='%ls'\n",si,errno,sr.paths[si]);
+            proc_log("Warning: seq file %d not found: %ls\n",si+1,sr.paths[si]);
+            seq_open_errors++;
         }
         seq_total_frames += file_frames[si];
-        proc_log("Seq file %d : %ls (%llu frames)\n",si,sr.paths[si],(unsigned long long)file_frames[si]);
     }
+    if(seq_open_errors)
+        proc_log("Warning     : %d sequence file(s) could not be opened\n", seq_open_errors);
     fclose(fin); fin=NULL; /* SeqReader manages file handles from here */
 
     /* Update total_secs to include all sequential files, then re-validate end time */
@@ -2641,7 +2670,7 @@ static int sdr_process_args(int argc, char *argv[])
                 proc_log("Error opening part file: %s\n",part_path);
                 rc=-1; break;
             }
-            proc_log("Writing part %d: %s\n",part,part_path);
+            proc_log_ts("Writing part %d: %s\n",part,part_path);
             { wchar_t *wp=(wchar_t*)malloc((strlen(part_path)+1)*sizeof(wchar_t));
               if(wp){ MultiByteToWideChar(CP_UTF8,0,part_path,-1,wp,(int)(strlen(part_path)+1));
                       PostMessageW(g_proc_hwnd,WM_SETOUTLABEL,0,(LPARAM)wp); } }
@@ -2686,14 +2715,14 @@ static int sdr_process_args(int argc, char *argv[])
             remove(outpath);
     }
     if(rc==2){
-        proc_log("Cancelled. Partial output: %s\n",outpath);
+        proc_log_ts("Cancelled. Partial output: %s\n",outpath);
         return 2;
     }
-    proc_log("Done. Output: %s\n",outpath);
+    proc_log_ts("Done. Output: %s\n",outpath);
     return 0;
 
 write_error:
-    proc_log("Fatal error  -  removing partial output.\n");
+    proc_log_ts("Fatal write error — removing partial output.\n");
     seq_close(&sr); fclose(fout); free(fir_h);
     remove(outpath);
     return 1;
@@ -2742,8 +2771,9 @@ write_error:
 /*  Batch job structure                                                */
 /* ------------------------------------------------------------------ */
 #define MAX_JOBS 64
+#define MAX_CMDLINE 65536  /* large enough for 256 --seq paths */
 typedef struct {
-    wchar_t cmdline[4096];
+    wchar_t cmdline[MAX_CMDLINE];
     wchar_t op_desc[128];
     wchar_t input_short[64];
     wchar_t output_short[64];
@@ -2763,7 +2793,7 @@ static size_t    g_log_buf_cap= 0;     /* allocated capacity */
 static int       g_sample_rate = 0;  /* sample rate of currently loaded file */
 static int       g_fi_fmt      = -1; /* format of currently loaded file */
 static wchar_t   g_out_folder[MAX_PATH] = {0}; /* custom output folder, or empty for same as input */
-static wchar_t   g_rec_info[128] = {0};  /* recording start/end info string */
+static wchar_t   g_rec_info[160] = {0};  /* recording start/end info string */
 static int       g_dur_secs    = 0;   /* total recording duration in seconds */
 static BOOL      g_outfile_warn = FALSE; /* TRUE when output label shows 4GB warning */
 static wchar_t   g_sr_info[64]  = {0};  /* sample rate info string */
@@ -3405,11 +3435,20 @@ static void update_channel_controls(void)
             }
         }
         int end_sod = fi.hour*3600 + fi.min*60 + fi.sec + dur_sec;
-        _snwprintf(g_rec_info,128,
-            L"Recording:  %02d:%02d:%02d — %02d:%02d:%02d UTC  (%dh %02dm %02ds)",
-            fi.hour,fi.min,fi.sec,
-            (end_sod/3600)%24,(end_sod%3600)/60,end_sod%60,
-            dur_sec/3600,(dur_sec%3600)/60,dur_sec%60);
+        int total_files = g_seq_count + 1;
+        if(total_files > 1)
+            _snwprintf(g_rec_info,160,
+                L"Recording:  %02d:%02d:%02d — %02d:%02d:%02d UTC  (%dh %02dm %02ds)   %d files",
+                fi.hour,fi.min,fi.sec,
+                (end_sod/3600)%24,(end_sod%3600)/60,end_sod%60,
+                dur_sec/3600,(dur_sec%3600)/60,dur_sec%60,
+                total_files);
+        else
+            _snwprintf(g_rec_info,160,
+                L"Recording:  %02d:%02d:%02d — %02d:%02d:%02d UTC  (%dh %02dm %02ds)",
+                fi.hour,fi.min,fi.sec,
+                (end_sod/3600)%24,(end_sod%3600)/60,end_sod%60,
+                dur_sec/3600,(dur_sec%3600)/60,dur_sec%60);
         g_dur_secs = dur_sec;
     } else {
         wcscpy(g_rec_info,L"Recording:  (no file loaded)");
@@ -3844,15 +3883,17 @@ static DWORD run_one_job(const wchar_t *cmdline)
     /* Parse cmdline into argv[] and call sdr_process_args() directly */
     /* Format: "path\\sdrtrim.exe" "infile" [options...] */
     /* Skip argv[0] (exe path) — sdr_process_args expects argv[1]=infile */
-    wchar_t tmp[4096];
-    wcsncpy(tmp, cmdline, 4095); tmp[4095]=L'\0';
+    wchar_t tmp[MAX_CMDLINE];
+    wcsncpy(tmp, cmdline, MAX_CMDLINE-1); tmp[MAX_CMDLINE-1]=L'\0';
 
     /* Tokenise respecting quoted strings */
-    char *argv_buf[64];
+    /* 2 tokens per --seq file (keyword + path) + ~10 for other args + 1 terminator */
+#define MAX_ARGV (SEQ_MAX*2+16)
+    char *argv_buf[MAX_ARGV];
     int argc = 0;
-    static char arg_store[64][512];
+    static char arg_store[MAX_ARGV][MAX_PATH];
     wchar_t *p = tmp;
-    while(*p && argc < 63){
+    while(*p && argc < MAX_ARGV-1){
         while(*p==L' ') p++;
         if(!*p) break;
         wchar_t *start;
@@ -3860,8 +3901,8 @@ static DWORD run_one_job(const wchar_t *cmdline)
         if(quoted){ p++; start=p; while(*p&&*p!=L'"') p++; }
         else       { start=p;    while(*p&&*p!=L' ') p++; }
         int len=(int)(p-start);
-        WideCharToMultiByte(CP_UTF8,0,start,len,arg_store[argc],511,NULL,NULL);
-        arg_store[argc][len]='\0';
+        WideCharToMultiByte(CP_UTF8,0,start,len,arg_store[argc],MAX_PATH-1,NULL,NULL);
+        arg_store[argc][MAX_PATH-1]='\0';
         argv_buf[argc]=arg_store[argc];
         argc++;
         if(quoted&&*p==L'"') p++;
@@ -3878,7 +3919,7 @@ static DWORD run_one_job(const wchar_t *cmdline)
 /* ------------------------------------------------------------------ */
 /*  Single-job worker thread                                          */
 /* ------------------------------------------------------------------ */
-typedef struct { wchar_t cmdline[4096]; } ThreadArgs;
+typedef struct { wchar_t cmdline[MAX_CMDLINE]; } ThreadArgs;
 
 static DWORD WINAPI run_thread(LPVOID param)
 {
@@ -4185,7 +4226,7 @@ static void btn_check_group(HWND hwnd, int checked_id, const int *ids, int n)
 /* ------------------------------------------------------------------ */
 /*  Layout helpers                                                     */
 /* ------------------------------------------------------------------ */
-#define FH (-13)
+#define FH (-12)
 
 static HWND mk_static(HWND p,const wchar_t *t,int x,int y,int w,int h)
 { HWND hw=CreateWindowExW(0,L"STATIC",t,WS_CHILD|WS_VISIBLE|SS_LEFT,x,y,w,h,p,NULL,g_hinst,NULL);
@@ -4589,7 +4630,7 @@ static void create_controls(HWND hwnd)
     g_font      =CreateFontW(FH,0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
     g_font_bold =CreateFontW(FH,0,0,0,FW_SEMIBOLD,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
     g_font_mono =CreateFontW(FH,0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,FIXED_PITCH,L"Consolas");
-    g_font_title=CreateFontW(-17,0,0,0,FW_LIGHT,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+    g_font_title=CreateFontW(-15,0,0,0,FW_LIGHT,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
 
     RECT cr; GetClientRect(hwnd,&cr);
     int W=cr.right; (void)cr.bottom;
@@ -4613,11 +4654,11 @@ static void create_controls(HWND hwnd)
     /* Sequence listbox */
     { HWND hl=CreateWindowExW(0,L"LISTBOX",NULL,
         WS_CHILD|WS_VISIBLE|WS_VSCROLL|WS_BORDER|LBS_NOTIFY|LBS_NOINTEGRALHEIGHT,
-        M+10,y+72,W-M*2-86,68,hwnd,(HMENU)(UINT_PTR)ID_SEQ_LIST,g_hinst,NULL);
+        M+10,y+72,W-M*2-86,120,hwnd,(HMENU)(UINT_PTR)ID_SEQ_LIST,g_hinst,NULL);
       SendMessageW(hl,WM_SETFONT,(WPARAM)g_font_mono,FALSE); }
     mk_btn(hwnd,ID_SEQ_REMOVE,L"Remove",W-M-72,y+72,68,22,BS_PUSHBUTTON);
     EnableWindow(GetDlgItem(hwnd,ID_SEQ_REMOVE),FALSE);
-    y+=160;
+    y+=212;
 
     /* ── Output Folder ── */
     { HWND hg=mk_group(hwnd,L"Output Folder",M,y,W-M*2,50); SetWindowLongW(hg,GWLP_ID,ID_OUTFOLDER_GROUP); }
@@ -5196,7 +5237,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
             if(g_font) SelectObject(di->hDC,g_font);
             SetTextColor(di->hDC,RGB(160,210,240));
             RECT vr=di->rcItem; vr.left+=14+sz.cx+10;
-            DrawTextW(di->hDC,L"v1.7.2",-1,&vr,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+            DrawTextW(di->hDC,L"v1.7.3",-1,&vr,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
             /* github right-aligned, light blue */
             RECT nr=di->rcItem; nr.right-=12;
             DrawTextW(di->hDC,L"github.com/45south",-1,&nr,DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
@@ -5398,12 +5439,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
                 g_yes_to_all=FALSE;
                 ThreadArgs *args=(ThreadArgs*)malloc(sizeof(ThreadArgs));
                 if(!args) break;
-                if(!build_cmdline(args->cmdline,4096)){ free(args); break; }
+                if(!build_cmdline(args->cmdline,MAX_CMDLINE)){ free(args); break; }
                 save_settings();
                 log_clear();
                 SendDlgItemMessageW(hwnd,ID_PROGRESS,0,0,0); /* trigger redraw at 0 */
                 g_progress=0; InvalidateRect(GetDlgItem(hwnd,ID_PROGRESS),NULL,FALSE);
-                wchar_t hdr[4096+32]; _snwprintf(hdr,4096+32,L"> %s\r\n\r\n",args->cmdline);
+                wchar_t hdr[MAX_CMDLINE+32]; _snwprintf(hdr,MAX_CMDLINE+32,L"> %s\r\n\r\n",args->cmdline);
                 log_append(hdr);
                 g_running=TRUE;
                 g_batch_run=FALSE;
@@ -5454,7 +5495,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
             }
             {
                 BatchJob *j=&g_jobs[g_job_count];
-                if(!build_cmdline(j->cmdline,4096)) break;
+                if(!build_cmdline(j->cmdline,MAX_CMDLINE)) break;
                 build_op_desc(j->op_desc,128);
                 wcsncpy(j->status,L"Pending",31);
                 /* Input short name */
@@ -5722,7 +5763,7 @@ int WINAPI wWinMain(HINSTANCE hi,HINSTANCE hp,LPWSTR lp,int ns)
     wc.lpszClassName=L"SDRTrimGUI";
     RegisterClassExW(&wc);
 
-    int cw=820, ch=676;
+    int cw=820, ch=720;
     RECT rc={0,0,cw,ch};
     AdjustWindowRect(&rc,WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,FALSE);
     int ww=rc.right-rc.left, wh=rc.bottom-rc.top;
@@ -5735,7 +5776,7 @@ int WINAPI wWinMain(HINSTANCE hi,HINSTANCE hp,LPWSTR lp,int ns)
     int saved_cy=(int)GetPrivateProfileIntW(L"W",L"cy",0,ini_p);
     int saved_x =(int)GetPrivateProfileIntW(L"W",L"x", -999999,ini_p);
     int saved_y =(int)GetPrivateProfileIntW(L"W",L"y", -999999,ini_p);
-    if(saved_cx>=660&&saved_cy>=700){ ww=saved_cx; wh=saved_cy; }
+    if(saved_cx>=660&&saved_cy>=720){ ww=saved_cx; wh=saved_cy; }
     /* Cap height to screen height */
     { int sh=GetSystemMetrics(SM_CYSCREEN); if(wh>sh-40) wh=sh-40; }
     if(saved_x!=-999999&&saved_y!=-999999){ sx=saved_x; sy=saved_y; }
