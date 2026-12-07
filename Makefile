@@ -1,32 +1,23 @@
-# Makefile for SDR Trim (sdrtrim.exe)
-# Build: make clean && make
-#
-# Requires MSYS2/MinGW-w64 on Windows
-#
-# Targets:
-#   make        — build sdrtrim.exe
-#   make clean  — remove build output
+# SDR Trim — Makefile
+# Cross-compile for Windows 64-bit using MinGW-w64
 
-CC     = gcc
-
-# -O3 enables auto-vectorisation of the DDC inner loop (SSE2/AVX)
-# -msse2 ensures SSE2 on 32-bit builds; no-op on 64-bit
-CFLAGS = -Wall -Wextra -O3 -msse2
-
-LIBS   = -lcomctl32 -lcomdlg32 -lshell32 -mwindows -municode -lm
-
-TARGET = sdrtrim.exe
-RES    = sdrtrim.res
+CC      = x86_64-w64-mingw32-gcc
+TARGET  = sdrtrim.exe
+SRC     = sdrtrim.c
+LIBS    = -lcomctl32 -lcomdlg32 -lshlwapi -luuid -lole32 -luxtheme -lwinmm -lmsimg32
+WINDRES = x86_64-w64-mingw32-windres
+RES     = sdrtrim_res.o
+CFLAGS  = -O2 -mwindows -municode -Wall -Wextra -Wno-unused-parameter
 
 .PHONY: all clean
 
 all: $(TARGET)
 
-$(RES): sdrtrim.rc sdrtrim.manifest
-	windres sdrtrim.rc -O coff -o $(RES)
+$(RES): sdrtrim.rc sdrtrim.ico
+	$(WINDRES) sdrtrim.rc -O coff -o $@
 
-$(TARGET): sdrtrim.c $(RES)
-	$(CC) $(CFLAGS) -o $@ sdrtrim.c $(RES) $(LIBS)
+$(TARGET): $(SRC) $(RES)
+	$(CC) $(CFLAGS) -o $@ $(SRC) $(RES) $(LIBS)
 
 clean:
 	rm -f $(TARGET) $(RES)

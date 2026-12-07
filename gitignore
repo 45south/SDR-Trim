@@ -1,19 +1,24 @@
-# Build outputs
+# Compiled output - source only
 *.exe
 *.o
 *.res
-sdrtrim
-sdrtrimgui
+*.obj
+*.dll
 
-# Settings file (user-specific)
-sdrtrimgui.ini
+# Test and scratch files
+*.wav
+*.raw
+*.sdr
+*.bak
+*_before_fix*.c
+*_test*
+harness/
+unpacked_manual/
+page-*.jpg
+*.pdf
 
-# IDE / editor
+# Editor / OS
+.vs/
 .vscode/
-*.code-workspace
-*.swp
-*~
-
-# OS
 Thumbs.db
-.DS_Store
+desktop.ini

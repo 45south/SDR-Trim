@@ -3,7 +3,7 @@
  *
  * Build (MSYS2/MinGW64):
  *   gcc -Wall -O2 -o sdrtrim.exe sdrtrim.c sdrtrim.res \
- *       -lcomctl32 -lcomdlg32 -lshell32 -luxtheme -mwindows -municode
+ *       -lcomctl32 -lcomdlg32 -lshell32 -luxtheme -lmsimg32 -mwindows -municode
  *
  * Single executable — no external dependencies.
  * Settings saved to sdrtrim.ini in the same folder.
@@ -55,6 +55,15 @@
 #define ID_FMT_PERSEUS      140
 #define ID_FMT_JAGUAR       141
 #define ID_FMT_SDRSHARP     158
+#define ID_FMT_SDRCONSOLE   159
+#define ID_SDRCONSOLE_RF64  160  /* sub-option: RF64 output for SDR Console */
+#define ID_RUN_HINT         161  /* small label below Run button on failure */
+#define ID_SEQ_DONT_SHOW    162  /* "Don't show again" checkbox in auto-sequence dialog */
+#define ID_FMT_WINRAD       165  /* HDSDR/Winrad output format */
+#define ID_LABEL_EDIT       167  /* output file label text field */
+#define ID_LABEL_STATIC     168  /* "Label:" static text */
+#define ID_SDRSHARP_RF64    169  /* SDR# RF64 output checkbox */
+#define ID_WINRAD_MODE      166  /* sub-option dropdown: 2GB / 4GB / No split / Raw */
 #define ID_OUT_16BIT        142
 #define ID_OUT_24BIT        143
 #define ID_BIT_LABEL        144
@@ -100,6 +109,11 @@
 /* Section-header statics use IDs 152-157 — identified by this range */
 #define ID_SECTION_FIRST    152
 #define ID_SECTION_LAST     157
+#define ID_VERSION_STATIC   163
+#define ID_SIZE_STATIC      164
+
+#define APP_VERSION         L"v1.7.4"
+#define APP_BUILD           L"20261206"
 
 /* Custom messages */
 #define WM_APPENDLOG    (WM_USER + 1)  /* wp=0 lp=heap wchar_t*; wp=1 done, lp=exitcode */
@@ -244,7 +258,9 @@ typedef enum {
     FMT_PERSEUS   = 4,
     FMT_JAGUAR    = 5,
     FMT_SDRSHARP  = 6,
-    FMT_UNKNOWN   = 7
+    FMT_SDRCONSOLE= 7,
+    FMT_WINRAD    = 8,
+    FMT_UNKNOWN   = 9
 } FileFormat;
 
 /* rcvr chunk as used by Perseus (flags=4) and Jaguar (flags=5).
@@ -275,7 +291,8 @@ typedef struct {
     int         sample_rate;        /* Hz                               */
     int         centre_freq_hz;     /* Hz                               */
     int         num_channels;       /* 2 (single) or 4 (dual)           */
-    int         bits_per_sample;    /* 16 or 24 (Perseus lower rates)   */
+    int         bits_per_sample;    /* 16, 24, or 32 (IEEE float)       */
+    int         audio_format;       /* 1=PCM, 3=IEEE float              */
     int64_t     epoch;              /* Unix timestamp of recording start */
     int         year, month, day;
     int         hour, minute, second;
@@ -284,6 +301,13 @@ typedef struct {
     uint64_t    data_bytes;         /* total sample data bytes          */
     char        filepath[512];
     RcvrChunk   rcvr;               /* preserved verbatim for Perseus/Jaguar output */
+    /* SDR Console XML auxi fields — preserved for round-trip output */
+    char        sdrc_radio_model[64];   /* e.g. "RSPdx" */
+    char        sdrc_radio_serial[64];
+    char        sdrc_sw_version[64];    /* e.g. "Version 3.3 build 3236" */
+    char        sdrc_created_by[128];
+    char        sdrc_internal_tag[32];  /* e.g. "6B12-1CF6-0330" */
+    int         sdrc_dual_mode;
 } RecInfo;
 
 /* ------------------------------------------------------------------ */
@@ -318,6 +342,18 @@ typedef struct {
     char     filename[84];
 } AuxiChunk;   /* 164 bytes */
 
+/* HDSDR/Winrad auxi chunk — 164 bytes, same size as AuxiChunk but different layout.
+   Two SYSTEMTIME structs (start/end), uint64 centre freq in Hz, then filename string. */
+typedef struct {
+    uint16_t start_year, start_month, start_dow, start_day;
+    uint16_t start_hour, start_minute, start_second, start_ms;  /* 16 bytes */
+    uint16_t stop_year,  stop_month,  stop_dow,  stop_day;
+    uint16_t stop_hour,  stop_minute,  stop_second,  stop_ms;   /* 16 bytes */
+    uint64_t centre_freq_hz;   /* Hz, uint64                               */
+    uint8_t  unknown[16];      /* second freq field + padding               */
+    char     filename[108];    /* null-terminated, e.g. HDSDR_...RF.wav    */
+} AuxiWinrad;   /* 164 bytes */
+
 typedef struct {
     uint64_t riff_size;
     uint64_t data_size;
@@ -329,6 +365,7 @@ typedef struct {
 
 typedef char _chk_fmt [sizeof(FmtChunk)    == 16  ? 1 : -1];
 typedef char _chk_auxi[sizeof(AuxiChunk)   == 164 ? 1 : -1];
+typedef char _chk_wrad[sizeof(AuxiWinrad)  == 164 ? 1 : -1];
 typedef char _chk_ds64[sizeof(Ds64Payload) == 28  ? 1 : -1];
 
 /* Linrad raw header size (handled via explicit byte I/O) */
@@ -454,6 +491,29 @@ static void next_day(int *y,int *m,int *d)
     if(++(*d)>dim){*d=1;if(++(*m)>12){*m=1;++(*y);}}
 }
 
+/* Set a file's creation and modification times to match the recording timestamp.
+ * epoch is seconds since 1970-01-01 UTC. Uses Win32 SetFileTime. */
+static void set_file_time_utc(const char *path, int64_t epoch)
+{
+    if(epoch <= 0 || !path || !path[0]) return;
+    /* Strip RF64: prefix if present */
+    if(strncmp(path,"RF64:",5)==0) path+=5;
+    /* Windows FILETIME = 100ns intervals since 1601-01-01 UTC */
+    uint64_t ft = ((uint64_t)(epoch + 11644473600LL)) * 10000000ULL;
+    FILETIME ftime;
+    ftime.dwLowDateTime  = (DWORD)(ft & 0xFFFFFFFF);
+    ftime.dwHighDateTime = (DWORD)(ft >> 32);
+    wchar_t wpath[MAX_PATH];
+    MultiByteToWideChar(CP_UTF8,0,path,-1,wpath,MAX_PATH);
+    HANDLE h = CreateFileW(wpath, FILE_WRITE_ATTRIBUTES,
+                           FILE_SHARE_READ|FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if(h != INVALID_HANDLE_VALUE){
+        SetFileTime(h, &ftime, &ftime, &ftime);
+        CloseHandle(h);
+    }
+}
+
 static int day_of_week(int y,int m,int d)
 {
     static const int t[]={0,3,2,5,0,3,5,1,4,6,2,4};
@@ -490,6 +550,15 @@ static void strip_extension(char *stem, const char *path)
 /* Parse SDRSharp filename: HH-MM-SS_<freq>Hz.wav  (e.g. 08-01-53_972000Hz.wav)
    Date taken from file modification timestamp (no date in filename).
    Returns 1 on success, 0 if pattern not matched. */
+/* Output files may carry a "<label>_" prefix (Label field). Returns the
+   position just after the next '_' in s, or NULL  -  used to retry a
+   filename pattern after each underscore so a label prefix is skipped. */
+static const char *label_next_start(const char *s)
+{
+    const char *u=strchr(s,'_');
+    return u ? u+1 : NULL;
+}
+
 static int parse_sdrsharp_filename(const char *path, RecInfo *r)
 {
     char stem[512];
@@ -498,8 +567,9 @@ static int parse_sdrsharp_filename(const char *path, RecInfo *r)
     if(!bn) bn = strrchr(stem, '/');
     if(bn) bn++; else bn = stem;
     int hh=0,mi=0,ss=0,cf_hz=0;
-    /* Pattern: HH-MM-SS_<freq>Hz */
-    if(sscanf(bn,"%2d-%2d-%2d_%dHz",&hh,&mi,&ss,&cf_hz)==4
+    /* Pattern: HH-MM-SS_<freq>Hz  (optionally preceded by a label prefix) */
+    for(const char *s=bn; s; s=label_next_start(s))
+    if(sscanf(s,"%2d-%2d-%2d_%dHz",&hh,&mi,&ss,&cf_hz)==4
        && hh>=0 && hh<=23 && mi>=0 && mi<=59 && ss>=0 && ss<=59 && cf_hz>0){
         r->hour=hh; r->minute=mi; r->second=ss;
         r->centre_freq_hz=cf_hz;
@@ -518,6 +588,66 @@ static int parse_sdrsharp_filename(const char *path, RecInfo *r)
         return 1;
     }
     return 0;
+}
+/* Parse SDR Console filename: DD-Mon-YYYY HHMMSS.mmm freq.000MHz[[ NNN]].wav
+   e.g. "04-Dec-2026 013154.908 90.000MHz.wav"  (RF64, single file)
+        "04-Dec-2026 015254.816 90.000MHz 000.wav"  (standard, sequential)
+   Month abbreviations: Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec */
+
+/* Returns the sequential index (NNN) from an SDR Console sequential filename,
+   or -1 if the filename has no index (RF64 single-file style). */
+static int sdrconsole_seq_index(const char *path)
+{
+    char stem[512]; strip_extension(stem, path);
+    const char *bn = strrchr(stem,'\\'); if(!bn) bn=strrchr(stem,'/');
+    if(bn) bn++; else bn=stem;
+    /* skip date token */
+    const char *p=bn; while(*p&&*p!=' ')p++; if(*p==' ')p++;
+    /* skip time token */
+    while(*p&&*p!=' ')p++; if(*p==' ')p++;
+    /* skip freq token */
+    while(*p&&*p!=' ')p++; if(*p==' ')p++;
+    /* what remains should be the NNN index */
+    if(*p=='\0') return -1; /* no index — RF64/single */
+    int idx=-1;
+    if(sscanf(p,"%d",&idx)==1) return idx;
+    return -1;
+}
+
+static int parse_sdrconsole_filename(const char *path, RecInfo *r)
+{
+    char stem[512]; strip_extension(stem, path);
+    const char *bn = strrchr(stem,'\\'); if(!bn) bn=strrchr(stem,'/');
+    if(bn) bn++; else bn=stem;
+    int dd=0,yy=0,hh=0,mi=0,ss=0;
+    char mon[8]={0};
+    double freq_mhz=0.0;
+    /* Pattern: "DD-Mon-YYYY HHMMSS.mmm freq.000MHz[.wav]"  (RF64 single)
+                "DD-Mon-YYYY HHMMSS.mmm freq.000MHz NNN[.wav]"  (sequential)
+       optionally preceded by a label prefix */
+    { const char *s=bn;
+      while(s && sscanf(s,"%2d-%3s-%4d %2d%2d%2d",&dd,mon,&yy,&hh,&mi,&ss)!=6)
+          s=label_next_start(s);
+      if(!s) return 0;
+      bn=s; }
+    /* find MHz frequency — scan past date and time tokens */
+    const char *p=bn;
+    while(*p && *p!=' ') p++;   /* skip date */
+    if(*p==' ') p++;
+    while(*p && *p!=' ') p++;   /* skip time */
+    if(*p==' ') p++;
+    if(sscanf(p,"%lf",&freq_mhz)!=1) return 0;
+    static const char *months[]={"Jan","Feb","Mar","Apr","May","Jun",
+                                  "Jul","Aug","Sep","Oct","Nov","Dec"};
+    int mo=0;
+    for(int i=0;i<12;i++) if(strncasecmp(mon,months[i],3)==0){mo=i+1;break;}
+    if(mo==0||yy<2000||dd<1||dd>31||freq_mhz<=0.0) return 0;
+    r->year=yy; r->month=mo; r->day=dd;
+    r->hour=hh; r->minute=mi; r->second=ss;
+    r->centre_freq_hz=(int)(freq_mhz*1e6+0.5);
+    r->epoch=utc_to_unix(yy,mo,dd,hh,mi,ss);
+    r->fmt=FMT_SDRCONSOLE;
+    return 1;
 }
 static int parse_sdruno_filename(const char *path, RecInfo *r)
 {
@@ -539,6 +669,40 @@ static int parse_sdruno_filename(const char *path, RecInfo *r)
         return 1;
     }
     return 0;
+}
+
+/* Parse HDSDR/Winrad filename:
+   HDSDR_YYYYMMDD_HHMMSSz_FFFFFkHz_RF.wav   (WAV split or RF64)
+   HDSDR_YYYYMMDD_HHMMSSz_FFFFFkHz_RF_pcm16_NNN.raw  (raw)
+   HDSDR_YYYYMMDD_HHMMSSz_FFFFFkHz_RF_NNN.wav         (Perseus mode, segmented)
+   Returns 1 on success, 0 if not an HDSDR filename. */
+static int parse_winrad_filename(const char *path, RecInfo *r)
+{
+    char stem[512];
+    strip_extension(stem, path);
+    const char *bn = strrchr(stem, '\\');
+    if(!bn) bn = strrchr(stem, '/');
+    if(bn) bn++; else bn = stem;
+    int yy=0,mo=0,dd=0,hh=0,mi=0,ss=0,cf_khz=0;
+    /* Find "HDSDR_YYYYMMDD_HHMMSS" (optionally preceded by a label prefix) */
+    { const char *s=bn;
+      while(s && !(strncmp(s,"HDSDR_",6)==0 &&
+                   sscanf(s,"HDSDR_%4d%2d%2d_%2d%2d%2d",&yy,&mo,&dd,&hh,&mi,&ss)==6))
+          s=label_next_start(s);
+      if(!s) return 0;
+      bn=s; }
+    /* Find kHz frequency — scan for 'Z_' separator after timestamp */
+    const char *p = bn+6+8+1+6; /* skip "HDSDR_YYYYMMDD_HHMMSS" */
+    if(*p=='Z'||*p=='z') p++; /* skip Z suffix */
+    if(*p=='_') p++;
+    if(sscanf(p,"%dkHz",&cf_khz)!=1) return 0;
+    if(yy<2000||mo<1||mo>12||dd<1||dd>31||cf_khz<=0) return 0;
+    r->year=yy; r->month=mo; r->day=dd;
+    r->hour=hh; r->minute=mi; r->second=ss;
+    r->centre_freq_hz=cf_khz*1000;
+    r->epoch=utc_to_unix(yy,mo,dd,hh,mi,ss);
+    r->fmt=FMT_WINRAD;
+    return 1;
 }
 
 static int parse_wavviewdx_filename(const char *path, RecInfo *r)
@@ -616,6 +780,28 @@ static int parse_linrad_filename(const char *path, RecInfo *r,
     return 1;
 }
 
+/* Extract an XML attribute value from a UTF-16LE buffer.
+   Finds attr="value" and copies value (narrow ASCII) into out[out_sz]. */
+static void xml_attr_utf16(const uint16_t *buf, int nchars,
+                            const char *attr, char *out, int out_sz)
+{
+    out[0]='\0';
+    int alen=(int)strlen(attr);
+    for(int i=0; i<nchars-alen-2; i++){
+        int j;
+        for(j=0;j<alen;j++) if(buf[i+j]!=(uint16_t)(unsigned char)attr[j]) break;
+        if(j!=alen) continue;
+        if(buf[i+alen]!=(uint16_t)'=') continue;
+        if(buf[i+alen+1]!=(uint16_t)'"') continue;
+        int start=i+alen+2, k=0;
+        while(start+k<nchars && buf[start+k]!=(uint16_t)'"' && k<out_sz-1){
+            out[k]=(char)(buf[start+k]&0xFF); k++;
+        }
+        out[k]='\0';
+        return;
+    }
+}
+
 /* Detect input format and fill RecInfo. Returns 1 on success. */
 static int detect_input(const char *path, RecInfo *r, FILE *fp,
                          LinradHdr *linrad_hdr_out)
@@ -689,6 +875,7 @@ static int detect_input(const char *path, RecInfo *r, FILE *fp,
             r->sample_rate      = (int)fmt.sample_rate;
             r->num_channels     = (int)fmt.num_channels;
             r->bits_per_sample  = (int)fmt.bits_per_sample;
+            r->audio_format     = (int)fmt.audio_format;
             r->tuner            = (r->num_channels==4)?TUNER_DUAL:TUNER_SINGLE;
             /* data chunk */
             int64_t data_off=fmt_off+8+(int64_t)fmt_sz;
@@ -732,6 +919,7 @@ static int detect_input(const char *path, RecInfo *r, FILE *fp,
             r->sample_rate      = (int)fmt.sample_rate;
             r->num_channels     = (int)fmt.num_channels;
             r->bits_per_sample  = (int)fmt.bits_per_sample;
+            r->audio_format     = (int)fmt.audio_format;
             r->tuner            = (r->num_channels==4)?TUNER_DUAL:TUNER_SINGLE;
             /* Skip any fmt extension bytes */
             if(fmt_sz>sizeof(fmt))
@@ -745,18 +933,55 @@ static int detect_input(const char *path, RecInfo *r, FILE *fp,
                 uint8_t cid[4]; if(fread(cid,1,4,fp)!=4) break;
                 uint32_t csz;   if(fread(&csz,4,1,fp)!=1) break;
                 if(cid[0]=='a'&&cid[1]=='u'&&cid[2]=='x'&&cid[3]=='i'){
-                    if(csz>=sizeof(AuxiChunk)){
-                        AuxiChunk auxi;
-                        if(fread(&auxi,sizeof(auxi),1,fp)==1){
-                            r->year  =auxi.start_year;  r->month =auxi.start_month;
-                            r->day   =auxi.start_day;   r->hour  =auxi.start_hour;
-                            r->minute=auxi.start_minute;r->second=auxi.start_second;
-                            r->centre_freq_hz=auxi.centre_freq_hz;
-                            r->epoch=utc_to_unix(r->year,r->month,r->day,
-                                                  r->hour,r->minute,r->second);
+                    if(csz!=sizeof(AuxiChunk) && csz>=4 && csz<=65536){
+                        /* Large auxi — likely SDR Console XML; extract fields */
+                        uint8_t *xmlbuf=(uint8_t*)malloc(csz);
+                        if(xmlbuf && fread(xmlbuf,1,csz,fp)==csz){
+                            const uint16_t *w=(const uint16_t*)xmlbuf;
+                            int nw=(int)(csz/2);
+                            xml_attr_utf16(w,nw,"RadioModel",
+                                r->sdrc_radio_model,sizeof(r->sdrc_radio_model));
+                            xml_attr_utf16(w,nw,"RadioSerial",
+                                r->sdrc_radio_serial,sizeof(r->sdrc_radio_serial));
+                            xml_attr_utf16(w,nw,"SoftwareVersion",
+                                r->sdrc_sw_version,sizeof(r->sdrc_sw_version));
+                            xml_attr_utf16(w,nw,"CreatedBy",
+                                r->sdrc_created_by,sizeof(r->sdrc_created_by));
+                            xml_attr_utf16(w,nw,"InternalTag",
+                                r->sdrc_internal_tag,sizeof(r->sdrc_internal_tag));
                         }
-                        if(csz>sizeof(AuxiChunk))
-                            file_seek(fp,(int64_t)(csz-sizeof(AuxiChunk)),SEEK_CUR);
+                        free(xmlbuf);
+                        if(csz&1) file_seek(fp,1,SEEK_CUR);
+                    } else if(csz==sizeof(AuxiChunk)){
+                        /* Peek at the raw bytes to decide: HDSDR auxi or SDRuno auxi.
+                           HDSDR stores a uint64 centre freq at offset 32; SDRuno stores
+                           a int32 there.  Distinguish by checking the filename field at
+                           offset 56 — HDSDR always writes "HDSDR_" there for split WAV. */
+                        AuxiWinrad wauxi;
+                        if(fread(&wauxi,sizeof(wauxi),1,fp)==1){
+                            if(strncmp(wauxi.filename,"HDSDR_",6)==0){
+                                /* HDSDR/Winrad auxi */
+                                r->fmt=FMT_WINRAD;
+                                r->year  =(int)wauxi.start_year;
+                                r->month =(int)wauxi.start_month;
+                                r->day   =(int)wauxi.start_day;
+                                r->hour  =(int)wauxi.start_hour;
+                                r->minute=(int)wauxi.start_minute;
+                                r->second=(int)wauxi.start_second;
+                                r->centre_freq_hz=(int)wauxi.centre_freq_hz;
+                                r->epoch=utc_to_unix(r->year,r->month,r->day,
+                                                      r->hour,r->minute,r->second);
+                            } else {
+                                /* SDRuno auxi — reinterpret bytes as AuxiChunk */
+                                AuxiChunk *auxi=(AuxiChunk*)&wauxi;
+                                r->year  =auxi->start_year;  r->month =auxi->start_month;
+                                r->day   =auxi->start_day;   r->hour  =auxi->start_hour;
+                                r->minute=auxi->start_minute;r->second=auxi->start_second;
+                                r->centre_freq_hz=auxi->centre_freq_hz;
+                                r->epoch=utc_to_unix(r->year,r->month,r->day,
+                                                      r->hour,r->minute,r->second);
+                            }
+                        }
                     } else {
                         file_seek(fp,(int64_t)csz,SEEK_CUR);
                     }
@@ -771,14 +996,19 @@ static int detect_input(const char *path, RecInfo *r, FILE *fp,
                             unix_to_utc(r->epoch,&r->year,&r->month,&r->day,
                                                   &r->hour,&r->minute,&r->second);
                             /* flags=5 -> Jaguar 1.6MHz; flags=4 -> check padding byte 16:
-                             * Perseus has padding[4]=0x01, Jaguar 2MHz has padding[4]=0x00 */
-                            if(rcvr.flags==5)
-                                r->fmt = FMT_JAGUAR;
-                            else if(rcvr.flags==4 && rcvr.padding[4]==0x00
-                                    && r->sample_rate==2000000)
-                                r->fmt = FMT_JAGUAR; /* Jaguar 2MHz only at exactly 2MHz */
-                            else
-                                r->fmt = FMT_PERSEUS;
+                             * Perseus has padding[4]=0x01, Jaguar 2MHz has padding[4]=0x00
+                             * HDSDR Perseus mode: filename starts with HDSDR_ */
+                            { RecInfo tmp; memset(&tmp,0,sizeof(tmp));
+                              if(parse_winrad_filename(path,&tmp))
+                                  r->fmt = FMT_WINRAD; /* HDSDR recording Perseus output */
+                              else if(rcvr.flags==5)
+                                  r->fmt = FMT_JAGUAR;
+                              else if(rcvr.flags==4 && rcvr.padding[4]==0x00
+                                      && r->sample_rate==2000000)
+                                  r->fmt = FMT_JAGUAR;
+                              else
+                                  r->fmt = FMT_PERSEUS;
+                            }
                         }
                         if(csz>sizeof(RcvrChunk))
                             file_seek(fp,(int64_t)(csz-sizeof(RcvrChunk)),SEEK_CUR);
@@ -797,6 +1027,33 @@ static int detect_input(const char *path, RecInfo *r, FILE *fp,
                     break;
                 } else {
                     file_seek(fp,(int64_t)csz+(csz&1),SEEK_CUR);
+                }
+            }
+            /* If auxi already identified this as HDSDR, filename already applied — done. */
+            if(r->fmt==FMT_WINRAD){
+                /* For RF64 HDSDR (no filename in auxi), recover from filename */
+                if(r->year==0){
+                    RecInfo tmp; memset(&tmp,0,sizeof(tmp));
+                    if(parse_winrad_filename(path,&tmp)){
+                        r->year=tmp.year; r->month=tmp.month; r->day=tmp.day;
+                        r->hour=tmp.hour; r->minute=tmp.minute; r->second=tmp.second;
+                        r->centre_freq_hz=tmp.centre_freq_hz;
+                        r->epoch=tmp.epoch;
+                    }
+                }
+                return 1;
+            }
+            /* Check if this is an SDR Console file (standard WAV sequential).
+               Always overwrite CF from filename — auxi XML reads as garbage. */
+            {
+                RecInfo tmp; memset(&tmp,0,sizeof(tmp));
+                if(parse_sdrconsole_filename(path,&tmp)){
+                    r->fmt=FMT_SDRCONSOLE;
+                    r->year=tmp.year; r->month=tmp.month; r->day=tmp.day;
+                    r->hour=tmp.hour; r->minute=tmp.minute; r->second=tmp.second;
+                    r->centre_freq_hz=tmp.centre_freq_hz;
+                    r->epoch=tmp.epoch;
+                    return 1;
                 }
             }
             /* Check if this is an SDRSharp file (no auxi chunk — metadata from filename) */
@@ -832,7 +1089,12 @@ static int detect_input(const char *path, RecInfo *r, FILE *fp,
     /* ── RF64 WAV ── */
     if(magic[0]=='R'&&magic[1]=='F'&&magic[2]=='6'&&magic[3]=='4'){
         /* Handle RF64 similarly to RIFF  -  scan for fmt and data chunks */
-        r->fmt=FMT_SDRUNO;   /* RF64 WAV is SDRuno format */
+        /* Determine format from filename first; fall back to SDRuno */
+        { RecInfo tmp; memset(&tmp,0,sizeof(tmp));
+          if(parse_winrad_filename(path,&tmp))           r->fmt=FMT_WINRAD;
+          else if(parse_sdrconsole_filename(path,&tmp))  r->fmt=FMT_SDRCONSOLE;
+          else if(parse_sdrsharp_filename(path,&tmp))    r->fmt=FMT_SDRSHARP;
+          else                                           r->fmt=FMT_SDRUNO; }
         file_seek(fp,12,SEEK_SET);
         /* skip ds64 */
         uint8_t cid[4];
@@ -849,55 +1111,85 @@ static int detect_input(const char *path, RecInfo *r, FILE *fp,
                 r->sample_rate     =(int)fmt.sample_rate;
                 r->num_channels    =(int)fmt.num_channels;
                 r->bits_per_sample =(int)fmt.bits_per_sample;
+                r->audio_format    =(int)fmt.audio_format;
                 r->tuner=(r->num_channels==4)?TUNER_DUAL:TUNER_SINGLE;
                 if(csz>sizeof(fmt)) file_seek(fp,(int64_t)(csz-sizeof(fmt)),SEEK_CUR);
             } else if(cid[0]=='a'&&cid[1]=='u'&&cid[2]=='x'&&cid[3]=='i'){
-                AuxiChunk auxi;
-                if(fread(&auxi,sizeof(auxi),1,fp)!=1) break;
-                r->year=auxi.start_year; r->month=auxi.start_month;
-                r->day=auxi.start_day;   r->hour=auxi.start_hour;
-                r->minute=auxi.start_minute; r->second=auxi.start_second;
-                r->centre_freq_hz=auxi.centre_freq_hz;
-                r->epoch=utc_to_unix(r->year,r->month,r->day,
-                                      r->hour,r->minute,r->second);
-                if(csz>sizeof(auxi)) file_seek(fp,(int64_t)(csz-sizeof(auxi)),SEEK_CUR);
+                /* SDR Console RF64 uses a large UTF-16 XML auxi chunk (not the
+                   164-byte binary SDRuno struct). Detect by size and format. */
+                if(r->fmt==FMT_SDRCONSOLE || csz!=sizeof(AuxiChunk)){
+                    /* XML auxi — extract radio/software fields, then skip */
+                    if(r->fmt==FMT_SDRCONSOLE && csz>=4 && csz<=65536){
+                        uint8_t *xmlbuf=(uint8_t*)malloc(csz);
+                        if(xmlbuf && fread(xmlbuf,1,csz,fp)==csz){
+                            const uint16_t *w=(const uint16_t*)xmlbuf;
+                            int nw=(int)(csz/2);
+                            xml_attr_utf16(w,nw,"RadioModel",
+                                r->sdrc_radio_model,sizeof(r->sdrc_radio_model));
+                            xml_attr_utf16(w,nw,"RadioSerial",
+                                r->sdrc_radio_serial,sizeof(r->sdrc_radio_serial));
+                            xml_attr_utf16(w,nw,"SoftwareVersion",
+                                r->sdrc_sw_version,sizeof(r->sdrc_sw_version));
+                            xml_attr_utf16(w,nw,"CreatedBy",
+                                r->sdrc_created_by,sizeof(r->sdrc_created_by));
+                            xml_attr_utf16(w,nw,"InternalTag",
+                                r->sdrc_internal_tag,sizeof(r->sdrc_internal_tag));
+                            free(xmlbuf);
+                            if(csz&1) file_seek(fp,1,SEEK_CUR);
+                        } else {
+                            free(xmlbuf);
+                            file_seek(fp,(int64_t)csz+(csz&1),SEEK_CUR);
+                        }
+                    } else {
+                        file_seek(fp,(int64_t)csz+(csz&1),SEEK_CUR);
+                    }
+                } else {
+                    AuxiChunk auxi;
+                    if(fread(&auxi,sizeof(auxi),1,fp)!=1) break;
+                    r->year=auxi.start_year; r->month=auxi.start_month;
+                    r->day=auxi.start_day;   r->hour=auxi.start_hour;
+                    r->minute=auxi.start_minute; r->second=auxi.start_second;
+                    r->centre_freq_hz=auxi.centre_freq_hz;
+                    r->epoch=utc_to_unix(r->year,r->month,r->day,
+                                          r->hour,r->minute,r->second);
+                    if(csz>sizeof(auxi)) file_seek(fp,(int64_t)(csz-sizeof(auxi)),SEEK_CUR);
+                }
             } else if(cid[0]=='d'&&cid[1]=='a'&&cid[2]=='t'&&cid[3]=='a'){
                 r->data_offset=file_tell(fp);
                 /* true size from ds64  -  for now use file size */
                 file_seek(fp,0,SEEK_END);
                 int64_t fsz=file_tell(fp);
                 r->data_bytes=(uint64_t)(fsz-r->data_offset);
-                return 1;
+                break;  /* fall through to filename recovery below */
             } else {
                 file_seek(fp,(int64_t)csz+(csz&1),SEEK_CUR);
             }
         }
-        /* Fallback: if auxi gave no date, try filename.
-           Also handles RF64 SDR Connect and SDRSharp (no auxi chunk). */
-        if(r->year==0){
-            /* Try SDRSharp filename first (RF64, no auxi, HH-MM-SS_<freq>Hz) */
-            {
-                RecInfo tmp; memset(&tmp,0,sizeof(tmp));
-                if(parse_sdrsharp_filename(path,&tmp)){
-                    r->fmt=FMT_SDRSHARP;
-                    r->year=tmp.year; r->month=tmp.month; r->day=tmp.day;
-                    r->hour=tmp.hour; r->minute=tmp.minute; r->second=tmp.second;
-                    r->centre_freq_hz=tmp.centre_freq_hz;
-                    r->epoch=tmp.epoch;
-                    return 1;
-                }
-            }
-            /* Try SDRuno filename */
+        /* Recover date/freq from filename — always for SDRConsole (XML auxi
+           was skipped), and for others when auxi gave no date. */
+        if(r->year==0 || r->fmt==FMT_SDRCONSOLE || r->fmt==FMT_WINRAD){
             RecInfo tmp; memset(&tmp,0,sizeof(tmp));
-            if(parse_sdruno_filename(path,&tmp)){
+            if(r->fmt==FMT_WINRAD && parse_winrad_filename(path,&tmp)){
                 r->year=tmp.year; r->month=tmp.month; r->day=tmp.day;
                 r->hour=tmp.hour; r->minute=tmp.minute; r->second=tmp.second;
                 if(r->centre_freq_hz==0) r->centre_freq_hz=tmp.centre_freq_hz;
-                r->epoch=utc_to_unix(r->year,r->month,r->day,
-                                      r->hour,r->minute,r->second);
-            }
-            /* Try SDR Connect filename */
-            if(r->year==0){
+                r->epoch=tmp.epoch;
+            } else if(r->fmt==FMT_SDRCONSOLE && parse_sdrconsole_filename(path,&tmp)){
+                r->year=tmp.year; r->month=tmp.month; r->day=tmp.day;
+                r->hour=tmp.hour; r->minute=tmp.minute; r->second=tmp.second;
+                r->centre_freq_hz=tmp.centre_freq_hz;
+                r->epoch=tmp.epoch;
+            } else if(r->fmt==FMT_SDRSHARP && parse_sdrsharp_filename(path,&tmp)){
+                r->year=tmp.year; r->month=tmp.month; r->day=tmp.day;
+                r->hour=tmp.hour; r->minute=tmp.minute; r->second=tmp.second;
+                if(r->centre_freq_hz==0) r->centre_freq_hz=tmp.centre_freq_hz;
+                r->epoch=tmp.epoch;
+            } else if(r->fmt==FMT_SDRUNO && parse_sdruno_filename(path,&tmp)){
+                r->year=tmp.year; r->month=tmp.month; r->day=tmp.day;
+                r->hour=tmp.hour; r->minute=tmp.minute; r->second=tmp.second;
+                if(r->centre_freq_hz==0) r->centre_freq_hz=tmp.centre_freq_hz;
+                r->epoch=utc_to_unix(r->year,r->month,r->day,r->hour,r->minute,r->second);
+            } else if(r->fmt==FMT_SDRCONNECT){
                 char stem[512]; strip_extension(stem,path);
                 const char *bn=strrchr(stem,'\\');
                 if(!bn) bn=strrchr(stem,'/');
@@ -905,7 +1197,6 @@ static int detect_input(const char *path, RecInfo *r, FILE *fp,
                 int yy=0,mo=0,dd=0,hh=0,mi=0,ss=0,ff=0;
                 if(sscanf(bn,"SDRconnect_IQ_%4d%2d%2d_%2d%2d%2d_%dHZ",
                           &yy,&mo,&dd,&hh,&mi,&ss,&ff)==7){
-                    r->fmt=FMT_SDRCONNECT;
                     r->year=yy;r->month=mo;r->day=dd;
                     r->hour=hh;r->minute=mi;r->second=ss;
                     r->centre_freq_hz=ff;
@@ -926,7 +1217,8 @@ static int detect_input(const char *path, RecInfo *r, FILE *fp,
 
     proc_log(
         "Error: cannot detect input format for '%s'.\n"
-        "  Supported formats: Linrad raw, WavViewDX raw, SDRuno WAV, SDR Connect WAV, SDRSharp WAV\n",
+        "  Supported formats: Linrad raw, WavViewDX raw, SDRuno WAV, SDR Connect WAV,\n"
+        "  SDRSharp WAV, HDSDR/Winrad WAV (split, RF64, Perseus)\n",
         path);
     return 0;
 }
@@ -982,14 +1274,39 @@ static void build_sdrconnect_filename(char *out, size_t sz,
              year,month,day,hh,mm,ss,freq_hz);
 }
 
+/* SDR Console: "DD-Mon-YYYY HHMMSS.mmm freq.000MHz[[ NNN]].wav"
+   seq_idx = -1 for RF64 single file, >= 0 for sequential part number */
+static void build_sdrconsole_filename(char *out, size_t sz,
+    int year,int month,int day,int hh,int mm,int ss,
+    int freq_hz, int seq_idx)
+{
+    static const char *months[]={"Jan","Feb","Mar","Apr","May","Jun",
+                                  "Jul","Aug","Sep","Oct","Nov","Dec"};
+    const char *mon=(month>=1&&month<=12)?months[month-1]:"Jan";
+    double freq_mhz = freq_hz / 1e6;
+    if(seq_idx < 0)
+        snprintf(out,sz,"%02d-%s-%04d %02d%02d%02d.000 %.3fMHz.wav",
+                 day,mon,year,hh,mm,ss,freq_mhz);
+    else
+        snprintf(out,sz,"%02d-%s-%04d %02d%02d%02d.000 %.3fMHz %03d.wav",
+                 day,mon,year,hh,mm,ss,freq_mhz,seq_idx);
+}
+static void build_winrad_filename(char *out, size_t sz,
+    int year,int month,int day,int hh,int mm,int ss,
+    int freq_hz)
+{
+    snprintf(out,sz,"HDSDR_%04d%02d%02d_%02d%02d%02dZ_%dkHz_RF.wav",
+             year,month,day,hh,mm,ss,freq_hz/1000);
+}
+
 static void build_rcvr_filename(char *out, size_t sz,
     int year,int month,int day,int hh,int mm,int ss,
     int freq_hz, FileFormat fmt)
 {
     /* Use a timestamp-based filename matching the style of the other formats */
-    const char *prefix = (fmt==FMT_JAGUAR) ? "Jaguar" : "Perseus";
-    snprintf(out,sz,"%s_%04d%02d%02d_%02d%02d%02dZ_%dkHz.wav",
-             prefix,year,month,day,hh,mm,ss,freq_hz/1000);
+    (void)fmt;
+    snprintf(out,sz,"%04d%02d%02d_%02d%02d%02dZ_%dkHz.wav",
+             year,month,day,hh,mm,ss,freq_hz/1000);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1016,8 +1333,14 @@ static void patch_rf64(FILE *fp,int64_t ds64_pos,int64_t data_sz32_pos,
     ds64.riff_size=file_size-8; ds64.data_size=data_size;
     ds64.sample_count=frames; ds64.table_len=0;
     fwrite(&ds64,sizeof(ds64),1,fp);
+    /* Write actual data size in data chunk if it fits in 32 bits.
+     * When data_size < 0xFFFFFFFF, writing the real value lets parsers
+     * (e.g. Windows Explorer) that don't understand ds64 still find the
+     * LIST INFO chunk that follows.  Parsers that do understand RF64 use
+     * the ds64 data_size field above and ignore this field anyway. */
     file_seek(fp,data_sz32_pos,SEEK_SET);
-    uint32_t neg1=0xFFFFFFFF; fwrite(&neg1,4,1,fp);
+    uint32_t data_sz32 = (data_size >= 0xFFFFFFFFULL) ? 0xFFFFFFFFU : (uint32_t)data_size;
+    fwrite(&data_sz32,4,1,fp);
 }
 
 static void write_fmt_pcm(FILE *fp,uint32_t sr,uint16_t ch,uint16_t bps)
@@ -1030,6 +1353,20 @@ static void write_fmt_pcm(FILE *fp,uint32_t sr,uint16_t ch,uint16_t bps)
     fmt.block_align=(uint16_t)(ch*(bps/8));
     fmt.byte_rate=sr*fmt.block_align;
     fwrite(&fmt,sizeof(fmt),1,fp);
+}
+
+/* SDR Console uses an 18-byte fmt chunk (cbSize extension = 0) */
+static void write_fmt_pcm_ext(FILE *fp,uint32_t sr,uint16_t ch,uint16_t bps)
+{
+    fwrite("fmt ",1,4,fp);
+    uint32_t sz=18; fwrite(&sz,4,1,fp);
+    FmtChunk fmt;
+    fmt.audio_format=0x0001; fmt.num_channels=ch;
+    fmt.sample_rate=sr; fmt.bits_per_sample=bps;
+    fmt.block_align=(uint16_t)(ch*(bps/8));
+    fmt.byte_rate=sr*fmt.block_align;
+    fwrite(&fmt,sizeof(fmt),1,fp);
+    uint16_t cbSize=0; fwrite(&cbSize,2,1,fp);
 }
 
 /* Write SDRuno auxi chunk */
@@ -1055,6 +1392,215 @@ static void write_auxi(FILE *fp,int32_t cf_hz,
     fwrite(&a,sizeof(a),1,fp);
 }
 
+/* Write HDSDR/Winrad auxi chunk (164 bytes) — layout copied from genuine
+   HDSDR recordings:
+     +0  SYSTEMTIME start, +16 SYSTEMTIME stop
+     +32 centre freq (uint32 Hz), +36..+55 zero (AD/IF freq, BW, IQ offset)
+     +59 0x04, +60 centre freq again (uint32 Hz)
+     +68 next-file name (left empty)
+   SDR Console reads the centre frequency from this chunk. */
+static void write_auxi_winrad(FILE *fp,int32_t cf_hz,
+    int sy,int sm,int sd,int sh,int smin,int ssec,
+    int ey,int em,int ed,int eh,int emin,int esec)
+{
+    uint8_t a[164]; memset(a,0,sizeof(a));
+    uint16_t st[8]={(uint16_t)sy,(uint16_t)sm,(uint16_t)day_of_week(sy,sm,sd),(uint16_t)sd,
+                    (uint16_t)sh,(uint16_t)smin,(uint16_t)ssec,0};
+    uint16_t en[8]={(uint16_t)ey,(uint16_t)em,(uint16_t)day_of_week(ey,em,ed),(uint16_t)ed,
+                    (uint16_t)eh,(uint16_t)emin,(uint16_t)esec,0};
+    for(int i=0;i<8;i++){ a[i*2]=(uint8_t)(st[i]&0xFF); a[i*2+1]=(uint8_t)(st[i]>>8);
+                          a[16+i*2]=(uint8_t)(en[i]&0xFF); a[16+i*2+1]=(uint8_t)(en[i]>>8); }
+    uint32_t cf=(uint32_t)cf_hz;
+    for(int i=0;i<4;i++){ a[32+i]=(uint8_t)(cf>>(8*i)); a[60+i]=(uint8_t)(cf>>(8*i)); }
+    a[59]=0x04;
+    fwrite("auxi",1,4,fp);
+    uint32_t sz=164; fwrite(&sz,4,1,fp);
+    fwrite(a,1,sizeof(a),fp);
+}
+
+/* Write SDR Console XML auxi chunk (UTF-16LE, 1940 bytes = 0x794).
+   Matches the format produced by SDR Console V3. */
+static void write_auxi_sdrconsole(FILE *fp,
+    int32_t cf_hz, int sample_rate,
+    int sy,int sm,int sd,int sh,int smin,int ssec,
+    const char *outpath, int seq_index,
+    const char *radio_model, const char *radio_serial,
+    const char *sw_version, const char *created_by,
+    const char *internal_tag)
+{
+    static const char *mon_names[]={"Jan","Feb","Mar","Apr","May","Jun",
+                                    "Jul","Aug","Sep","Oct","Nov","Dec"};
+    const char *mon = (sm>=1&&sm<=12) ? mon_names[sm-1] : "Jan";
+
+    /* Use sensible defaults when source fields are empty */
+    if(!radio_model  || !radio_model[0])  radio_model  = "Unknown";
+    if(!radio_serial || !radio_serial[0]) radio_serial = "";
+    if(!sw_version   || !sw_version[0])   sw_version   = "3.4";
+    if(!created_by   || !created_by[0])   created_by   = "SDR-Radio.com";
+    if(!internal_tag || !internal_tag[0]) internal_tag = "0000-0000-0000";
+
+    /* Extract folder and filename from outpath */
+    char folder[512]="", filename[512]="";
+    const char *bn = strrchr(outpath,'\\');
+    if(!bn) bn=strrchr(outpath,'/');
+    if(bn){
+        size_t fl=(size_t)(bn-outpath);
+        if(fl>=sizeof(folder)) fl=sizeof(folder)-1;
+        memcpy(folder,outpath,fl); folder[fl]='\0';
+        bn++;
+    } else { bn=outpath; }
+    /* Strip RF64: prefix if present */
+    const char *fn_use = (strncmp(bn,"RF64:",5)==0) ? bn+5 : bn;
+    snprintf(filename,sizeof(filename),"%s",fn_use);
+
+    int bytes_per_sec = sample_rate * 2 * 2; /* 2ch * 2 bytes */
+
+    /* Compute Unix timestamp for UTCSeconds field */
+    int64_t utc_secs = utc_to_unix(sy, sm, sd, sh, smin, ssec);
+
+    /* Build narrow XML string — attribute names/order matched to SDR Console V3 */
+    char xml[4096];
+    int n = snprintf(xml, sizeof(xml),
+        "<?xml version=\"1.0\"?>"
+        "<SDR-XML-Root Description=\"Saved recording data\" Created=\"%02d-%s-%04d %02d:%02d\">"
+        "<Definition CurrentTimeUTC=\"%02d-%02d-%04d %02d:%02d:%02d\""
+        " Filename=\"%s\""
+        " FirstFile=\"%s\""
+        " Folder=\"%s\""
+        " InternalTag=\"%s\""
+        " PreviousFile=\"\""
+        " RadioModel=\"%s\""
+        " RadioSerial=\"%s\""
+        " SoftwareName=\"SDR Console\""
+        " SoftwareVersion=\"%s\""
+        " UTC=\"%02d-%02d-%04d %02d:%02d:%02d\""
+        " XMLLevel=\"XMLLevel003\""
+        " CreatedBy=\"%s\""
+        " TimeZoneStatus=\"0\""
+        " TimeZoneInfo=\"\""
+        " DualMode=\"0\""
+        " Sequence=\"%d\""
+        " ADFrequency=\"0\""
+        " BitsPerSample=\"16\""
+        " BytesPerSecond=\"%d\""
+        " RadioCenterFreq=\"%d\""
+        " SampleRate=\"%d\""
+        " UTCSeconds=\"%lld\""
+        "/></SDR-XML-Root>",
+        sd, mon, sy, sh, smin,
+        sd, sm, sy, sh, smin, ssec,
+        filename, filename, folder,
+        internal_tag, radio_model, radio_serial, sw_version,
+        sd, sm, sy, sh, smin, ssec,
+        created_by,
+        seq_index,
+        bytes_per_sec, cf_hz, sample_rate,
+        (long long)utc_secs);
+
+    /* Convert to UTF-16LE, pad to exactly 1922 bytes (0x782) — matches SDR Console V3.
+     * Real SDR Console XML is 960 chars + null = 961 UTF-16 words = 1922 bytes. */
+    uint16_t utf16[961]; /* 961 * 2 = 1922 bytes */
+    memset(utf16, 0, sizeof(utf16));
+    int xml_len = (n > 0 && n < (int)sizeof(xml)) ? n : (int)strlen(xml);
+    int wchars = (xml_len < 960) ? xml_len : 960;
+    for(int i=0; i<wchars; i++) utf16[i] = (uint16_t)(unsigned char)xml[i];
+
+    fwrite("auxi",1,4,fp);
+    uint32_t sz=1922; fwrite(&sz,4,1,fp); /* 0x782 */
+    fwrite(utf16,1,1922,fp);
+}
+
+/*
+ * Append LIST INFO chunk after audio data — SDR Console style.
+ * Maps to Windows Explorer Title/Artist/Album and SDR Console "Radio" column.
+ * Call AFTER finalise_wav() so it goes at the end of the file.
+ */
+static void write_list_info_sdrconsole(FILE *fp,
+    int32_t cf_hz, int sample_rate,
+    int sy, int sm, int sd, int sh, int smin, int ssec,
+    const char *outpath,          /* real path, no RF64: prefix */
+    const char *radio_model,
+    const char *created_by,       /* e.g. "User on LAPTOP-27G9A3HI" */
+    int is_rf64)
+{
+    if(!radio_model || !radio_model[0]) radio_model = "Unknown";
+    if(!created_by  || !created_by[0])  created_by  = "SDR-Radio.com";
+
+    /* IART: "SDR-Radio.com, RSPdx" */
+    char iart[128];
+    snprintf(iart, sizeof(iart), "SDR-Radio.com, %s", radio_model);
+
+    /* INAM: "90 MHz, BW 7 MHz, 2026-12-04 01:31" */
+    double freq_mhz  = cf_hz / 1e6;
+    double bw_mhz    = sample_rate / 1e6;
+    char freq_str[32], bw_str[32];
+    if(freq_mhz == (int)freq_mhz) snprintf(freq_str,sizeof(freq_str),"%.0f",freq_mhz);
+    else                           snprintf(freq_str,sizeof(freq_str),"%.3f",freq_mhz);
+    if(bw_mhz   == (int)bw_mhz)   snprintf(bw_str,  sizeof(bw_str),  "%.0f",bw_mhz);
+    else                           snprintf(bw_str,  sizeof(bw_str),  "%.3f",bw_mhz);
+    char inam[128];
+    snprintf(inam, sizeof(inam), "%s MHz, BW %s MHz, %04d-%02d-%02d %02d:%02d",
+             freq_str, bw_str, sy, sm, sd, sh, smin);
+
+    /* ICMT: "Created by LAPTOP\User on 2026-12-04 01:31:54, filename C:\...\file.wav" */
+    /* Parse "User on LAPTOP-NAME" -> "LAPTOP-NAME\User" */
+    char comp_user[256];
+    const char *on = strstr(created_by, " on ");
+    if(on){
+        char user[128]="", comp[128]="";
+        size_t ul = (size_t)(on - created_by);
+        if(ul >= sizeof(user)) ul = sizeof(user)-1;
+        memcpy(user, created_by, ul); user[ul]='\0';
+        snprintf(comp, sizeof(comp), "%s", on+4);
+        snprintf(comp_user, sizeof(comp_user), "%s\\%s", comp, user);
+    } else {
+        snprintf(comp_user, sizeof(comp_user), "%s", created_by);
+    }
+    char icmt[512];
+    snprintf(icmt, sizeof(icmt),
+             "Created by %s on %04d-%02d-%02d %02d:%02d:%02d, filename %s",
+             comp_user, sy, sm, sd, sh, smin, ssec,
+             outpath ? outpath : "");
+
+    /* ICOP */
+    const char *icop = "Software Copyright \xA9 2024 by SDR-Radio.com Ltd.";
+
+    /* IPRD */
+    const char *iprd = is_rf64 ? "SDR Data (IQ) Recordings, WAV RF64"
+                                : "SDR Data (IQ) Recordings, WAV";
+
+    /* Helper: write one INFO subchunk.
+     * SDR Console convention: size field = (strlen+1) rounded up to even.
+     * The extra null (when needed) is counted in the size, no separate pad byte.
+     * Windows Explorer requires this — it rejects chunks where size is odd. */
+    #define WRITE_INFO(tag, str) do { \
+        const char *_s = (str); \
+        uint32_t _n = (uint32_t)(strlen(_s)+1); \
+        uint32_t _e = _n + (_n & 1); /* round up to even */ \
+        fwrite((tag),1,4,fp); fwrite(&_e,4,1,fp); \
+        fwrite(_s,1,_n,fp); \
+        if(_n & 1) { char _z=0; fwrite(&_z,1,1,fp); } \
+    } while(0)
+
+    /* Measure total INFO payload size: 8-byte header + even-rounded data */
+    #define INFO_SZ(str) ({ const char *_s=(str); uint32_t _n=(uint32_t)(strlen(_s)+1); 8+_n+(_n&1); })
+    uint32_t payload = 4  /* "INFO" */
+        + INFO_SZ(iart) + INFO_SZ(icmt) + INFO_SZ(icop)
+        + INFO_SZ(inam) + INFO_SZ(iprd);
+
+    fwrite("LIST", 1, 4, fp);
+    fwrite(&payload, 4, 1, fp);
+    fwrite("INFO", 1, 4, fp);
+    WRITE_INFO("IART", iart);
+    WRITE_INFO("ICMT", icmt);
+    WRITE_INFO("ICOP", icop);
+    WRITE_INFO("INAM", inam);
+    WRITE_INFO("IPRD", iprd);
+
+    #undef WRITE_INFO
+    #undef INFO_SZ
+}
+
 /* Write SDR Connect JUNK chunk (28 zero bytes) */
 static void write_junk(FILE *fp)
 {
@@ -1078,21 +1624,39 @@ static int64_t write_wav_header(FILE *fp,
     int sy,int sm,int sd,int sh,int smin,int ssec,
     int ey,int em,int ed,int eh,int emin,int esec,
     const char *outpath,
+    /* SDR Console XML auxi passthrough fields (may be NULL/empty) */
+    const char *sdrc_radio_model, const char *sdrc_radio_serial,
+    const char *sdrc_sw_version,  const char *sdrc_created_by,
+    const char *sdrc_internal_tag,
     int *use_rf64_out, int64_t *ds64_pos_out)
 {
     /* Compute total header overhead:
        SDRuno:       RIFF(12) + fmt(8+16) + auxi(8+164) + data(8) = 216
        SDR Connect:  RIFF(12) + JUNK(8+28) + fmt(8+16) + data(8) = 80
        SDRSharp:     RF64(12) + ds64(8+28) + fmt(8+16) + data(8) = 80  (always RF64)
+       SDR Console RF64: RF64(12) + ds64(8+28) + fmt(8+18) + auxi(8+1922) + data(8) = 2012
+       SDR Console WAV:  RIFF(12) + fmt(8+18) + auxi(8+1924) + data(8) = 1978
        Perseus/Jag:  RIFF(12) + fmt(8+16) + rcvr(8+34) + data(8) = 86
     */
-    uint64_t overhead = (out_fmt==FMT_SDRUNO)    ? 216 :
+    uint64_t overhead = (out_fmt==FMT_SDRUNO||out_fmt==FMT_WINRAD) ? 216 :
                         (out_fmt==FMT_SDRCONNECT) ?  80 :
+                        (out_fmt==FMT_SDRCONSOLE) ? 1978 :
                         (out_fmt==FMT_PERSEUS||out_fmt==FMT_JAGUAR) ? 86 : 80;
-    /* Use RF64 for SDRuno and SDR Connect when output exceeds 4GB.
-     * SDRuno records in RF64 natively for large files. */
-    int use_rf64 = (out_fmt==FMT_SDRUNO || out_fmt==FMT_SDRCONNECT) &&
-                   (out_data_bytes >= 0xFFFFFFFFULL - overhead);
+    /* Use RF64 for SDRuno, SDR Connect when output exceeds 4GB.
+     * SDR Console: controlled by user sub-option (g_sdrconsole_rf64 arg via outpath hack:
+     *   we detect it by checking if outpath starts with "RF64:" prefix injected by caller) */
+    int sdrc_rf64 = (out_fmt==FMT_SDRCONSOLE) &&
+                    outpath && strncmp(outpath,"RF64:",5)==0;
+    /* SDRsharp RF64 mode: outpath prefixed with "SDRSHARPRF64:" by caller */
+    /* SDRsharp always uses RF64 — detected by "SDRSHARPRF64:" prefix on outpath */
+    int sdrsharp_rf64_mode = (out_fmt==FMT_SDRUNO) &&
+                              outpath && strncmp(outpath,"SDRSHARPRF64:",13)==0;
+    /* HDSDR RF64 mode (mode=2, no split): outpath prefixed with "WINRADRF64:" */
+    int winrad_rf64_mode = (out_fmt==FMT_WINRAD) &&
+                           outpath && strncmp(outpath,"WINRADRF64:",11)==0;
+    int use_rf64 = sdrc_rf64 || sdrsharp_rf64_mode || winrad_rf64_mode ||
+                   ((out_fmt==FMT_SDRUNO || out_fmt==FMT_SDRCONNECT) &&
+                    (out_data_bytes >= 0xFFFFFFFFULL - overhead));
     *use_rf64_out = use_rf64;
     *ds64_pos_out = -1;
 
@@ -1112,10 +1676,30 @@ static int64_t write_wav_header(FILE *fp,
         write_junk(fp);
     }
 
-    write_fmt_pcm(fp,sample_rate,channels,bits_per_sample);
+    if(out_fmt==FMT_SDRCONSOLE)
+        write_fmt_pcm_ext(fp,sample_rate,channels,bits_per_sample);
+    else
+        write_fmt_pcm(fp,sample_rate,channels,bits_per_sample);
 
     if(out_fmt==FMT_SDRUNO){
-        write_auxi(fp,cf_hz,sy,sm,sd,sh,smin,ssec,ey,em,ed,eh,emin,esec,outpath);
+        /* Strip internal "SDRSHARPRF64:" marker so it isn't stored in the auxi filename */
+        write_auxi(fp,cf_hz,sy,sm,sd,sh,smin,ssec,ey,em,ed,eh,emin,esec,
+                   sdrsharp_rf64_mode ? outpath+13 : outpath);
+    }
+    if(out_fmt==FMT_WINRAD){
+        /* HDSDR auxi — carries the centre frequency (SDR Console needs it) */
+        write_auxi_winrad(fp,cf_hz,sy,sm,sd,sh,smin,ssec,ey,em,ed,eh,emin,esec);
+    }
+    if(out_fmt==FMT_SDRCONSOLE){
+        /* SDR Console uses a large UTF-16LE XML auxi chunk (1940 bytes) */
+        const char *real_path = (outpath && strncmp(outpath,"RF64:",5)==0) ? outpath+5 : outpath;
+        int seq_idx = sdrconsole_seq_index(real_path);
+        if(seq_idx < 0) seq_idx = 0;
+        write_auxi_sdrconsole(fp, cf_hz, (int)sample_rate,
+            sy,sm,sd,sh,smin,ssec, real_path, seq_idx,
+            sdrc_radio_model, sdrc_radio_serial,
+            sdrc_sw_version,  sdrc_created_by,
+            sdrc_internal_tag);
     }
     if(out_fmt==FMT_PERSEUS||out_fmt==FMT_JAGUAR){
         /* Build rcvr chunk. flags field encodes the sample rate index:
@@ -1174,7 +1758,7 @@ static void finalise_wav(FILE *fp,int use_rf64,
 {
     int64_t total=file_tell(fp);
     uint64_t actual_data=(uint64_t)(total-(data_sz32_pos+4));
-    uint64_t actual_frames=actual_data/((uint64_t)out_ch_count*(uint64_t)out_bps);
+    uint64_t actual_frames=actual_data/((uint64_t)out_ch_count*(uint64_t)(out_bps/8));
 
     if(use_rf64){
         patch_rf64(fp,ds64_pos,data_sz32_pos,
@@ -1198,21 +1782,41 @@ static void finalise_wav(FILE *fp,int use_rf64,
 static time_t  _prog_start   = 0;
 static uint64_t _prog_offset = 0;  /* frames already done before current part */
 static uint64_t _prog_total  = 0;  /* total frames across all parts (0 = use per-part total) */
+static int _batch_job_idx    = 0;  /* current job index in batch (0-based) */
+static int _batch_job_total  = 0;  /* total jobs in batch (0 = not in batch) */
+static time_t  _batch_start  = 0;  /* wall-clock time when batch began (for ETA across all jobs) */
 
 static void progress_print(const char *label __attribute__((unused)),uint64_t done,uint64_t total)
 {
     /* If overall totals are set, use them for percent + ETA */
     uint64_t g_done  = (_prog_total>0) ? _prog_offset+done  : done;
     uint64_t g_total = (_prog_total>0) ? _prog_total        : total;
+    if(_prog_total>0 && g_done>g_total) g_done=g_total-1; /* don't flash 100% between parts */
 
-    /* Post percent to GUI */
+    /* Post percent to GUI — scale within batch slot if running a multi-job batch */
     int pct=(g_total>0)?(int)((double)g_done/(double)g_total*100.0):0;
     if(pct>100)pct=100;
+    if(_batch_job_total>1){
+        /* Scale pct into the range [job_start .. job_end) so bar never goes backward */
+        int slot = 100 / _batch_job_total;
+        pct = _batch_job_idx * slot + pct * slot / 100;
+    }
     PostMessageW(g_proc_hwnd,WM_UPDATEPROG,(WPARAM)pct,0);
-    /* ETA calculation — start timer once at the very beginning */
-    if(_prog_offset==0&&done==0) _prog_start=time(NULL);
+    /* ETA calculation — start timer once at the very beginning (if not already set) */
+    if(_prog_start==0) _prog_start=time(NULL);
     char eta[24]="ETA --:--:--";
-    if(g_done>0&&g_done<g_total&&_prog_start>0){
+    /* For batch: use batch-level elapsed time and batch-level percent for ETA */
+    if(_batch_job_total>1 && _batch_start>0){
+        time_t el=time(NULL)-_batch_start;
+        if(pct>0 && pct<100 && el>0){
+            long rem=(long)(((double)(100-pct)/(double)pct)*(double)el+0.5);
+            snprintf(eta,sizeof(eta),"ETA %02d:%02d:%02d",
+                     (int)(rem/3600),(int)((rem%3600)/60),(int)(rem%60));
+        } else if(pct>=100){
+            snprintf(eta,sizeof(eta),"Done %02d:%02d:%02d",
+                     (int)(el/3600),(int)((el%3600)/60),(int)(el%60));
+        }
+    } else if(g_done>0&&g_done<g_total&&_prog_start>0){
         time_t el=time(NULL)-_prog_start;
         if(el>0){
             long rem=(long)(((double)(g_total-g_done)/(double)g_done)*(double)el+0.5);
@@ -1228,7 +1832,17 @@ static void progress_print(const char *label __attribute__((unused)),uint64_t do
     wchar_t weta[32]; MultiByteToWideChar(CP_ACP,0,eta,-1,weta,32);
     PostMessageW(g_proc_hwnd,WM_UPDATEETA,0,(LPARAM)_wcsdup(weta));
 }
-static void progress_done(void){ PostMessageW(g_proc_hwnd,WM_UPDATEPROG,100,0); }
+static int _prog_split_active = 0; /* set while writing split parts: suppress per-part "done" */
+static void progress_done(void){
+    /* During split output each part's copy routine calls this; only the job end should */
+    if(_prog_split_active) return;
+    int pct = 100;
+    if(_batch_job_total>1){
+        int slot = 100 / _batch_job_total;
+        pct = (_batch_job_idx+1) * slot;
+    }
+    PostMessageW(g_proc_hwnd,WM_UPDATEPROG,(WPARAM)pct,0);
+}
 
 /* ------------------------------------------------------------------ */
 /*  FIR filter (Kaiser-windowed sinc)                                  */
@@ -1288,6 +1902,7 @@ static volatile BOOL g_pause;   /* forward declaration — defined in GUI global
 /* Sequence file list — shared between GUI and processing engine */
 static wchar_t   g_seq_paths[SEQ_MAX][MAX_PATH];
 static int       g_seq_count = 0;
+static BOOL      g_seq_auto_no_msg = FALSE; /* "Don't show again" for auto-sequence success */
 
 /* ------------------------------------------------------------------ */
 /*  Sequential file reader — transparently spans multiple input files  */
@@ -1300,12 +1915,13 @@ typedef struct {
     int64_t  data_offset;   /* byte offset to data in current file */
     int      in_ch;         /* channels per frame */
     int      sample_rate;   /* samples per second */
-    int      bytes_per_samp;/* 2=int16, 3=int24 */
+    int      bytes_per_samp;/* 2=int16, 3=int24, 4=float32 */
     int      last_logged;   /* last file index we logged a transition for */
 } SeqReader;
 
 /* Read exactly n_frames frames from the sequence, spanning files as needed.
  * For 24-bit input, converts each sample to 16-bit (top 16 of 24 bits).
+ * For 32-bit IEEE float input, converts each sample to 16-bit (clipped ±1.0).
  * Returns number of frames actually read (may be < n_frames at end of sequence). */
 static size_t seq_read_frames(SeqReader *sr, int16_t *buf, size_t n_frames)
 {
@@ -1336,6 +1952,31 @@ static size_t seq_read_frames(SeqReader *sr, int16_t *buf, size_t n_frames)
             size_t got = fread(buf + total*(size_t)spf,
                                sizeof(int16_t), want*(size_t)spf, sr->fp);
             size_t gf  = got / (size_t)spf;
+            total += gf;
+            if(gf < want){ fclose(sr->fp); sr->fp=NULL; sr->cur++; }
+        } else if(bps == 4){
+            /* 32-bit IEEE float: read as uint32 then convert to int16 */
+            size_t  raw  = want*(size_t)spf*4;
+            uint8_t *tmp = (uint8_t*)malloc(raw);
+            if(!tmp) break;
+            size_t got_b = fread(tmp, 1, raw, sr->fp);
+            size_t got_s = got_b / 4;
+            size_t gf    = got_s / (size_t)spf;
+            int16_t *out = buf + total*(size_t)spf;
+            for(size_t s=0; s<got_s; s++){
+                uint32_t bits = (uint32_t)tmp[s*4]
+                              | ((uint32_t)tmp[s*4+1]<<8)
+                              | ((uint32_t)tmp[s*4+2]<<16)
+                              | ((uint32_t)tmp[s*4+3]<<24);
+                float fv;
+                memcpy(&fv, &bits, sizeof(fv));
+                /* Scale ±1.0 float to ±32767 int16, clamp */
+                float scaled = fv * 32767.0f;
+                if(scaled >  32767.0f) scaled =  32767.0f;
+                if(scaled < -32768.0f) scaled = -32768.0f;
+                out[s] = (int16_t)(int32_t)scaled;
+            }
+            free(tmp);
             total += gf;
             if(gf < want){ fclose(sr->fp); sr->fp=NULL; sr->cur++; }
         } else {
@@ -1543,6 +2184,33 @@ static int resamp_process_block(Resampler *rs,
     return out_count;
 }
 
+/* ── Processing state carried between split parts ──
+ * When output is split, copy_resample()/copy_ddc() are called once per part.
+ * Without this, each part restarted its filters from silence (dropping the first
+ * few ms of output) and reset the DDC mixer phase. While _prog_split_active is
+ * set, the state is kept here at the end of each part and picked up by the next;
+ * carry_state_free() releases it when the split job ends. */
+static Resampler *g_rs_carry = NULL;          /* copy_resample */
+static struct {
+    int active;
+    float *hf, *aI, *aQ, *bI, *bQ;
+    int head, phase, skip_out;
+    double dc, ds;
+    uint64_t renorm_ctr;
+    Resampler *poly_rs;
+} g_ddc_carry;                                 /* copy_ddc */
+
+static void carry_state_free(void)
+{
+    resamp_free(g_rs_carry); g_rs_carry=NULL;
+    if(g_ddc_carry.active){
+        free(g_ddc_carry.hf); free(g_ddc_carry.aI); free(g_ddc_carry.aQ);
+        free(g_ddc_carry.bI); free(g_ddc_carry.bQ);
+        resamp_free(g_ddc_carry.poly_rs);
+    }
+    memset(&g_ddc_carry,0,sizeof(g_ddc_carry));
+}
+
 static int copy_resample(SeqReader *sr, FILE *fout,
     uint64_t in_frames, int in_ch, int out_ch, int out_bps,
     int fs_in, int fs_out,
@@ -1551,13 +2219,19 @@ static int copy_resample(SeqReader *sr, FILE *fout,
     /* Extract one channel pair (src_idx) from potentially multi-ch input */
     int src_idx = (ochan==OUT_CH2)?2:(ochan==OUT_CH1)?0:0;
 
-    proc_log("Creating resampler %d->%d Hz...\n", fs_in, fs_out);
-    Resampler *rs = resamp_create(fs_in, fs_out, 80.0f);
-    if(!rs){ proc_log("Error: resampler allocation failed\n"); return -1; }
+    Resampler *rs = NULL;
+    if(g_rs_carry){
+        /* Next split part: continue with the previous part's filter state */
+        rs = g_rs_carry; g_rs_carry = NULL;
+    } else {
+        proc_log("Creating resampler %d->%d Hz...\n", fs_in, fs_out);
+        rs = resamp_create(fs_in, fs_out, 80.0f);
+        if(!rs){ proc_log("Error: resampler allocation failed\n"); return -1; }
 
-    proc_log("Resampler: P=%d Q=%d tps=%d (%.1f MB)\n",
-             rs->P, rs->Q, rs->tps,
-             (double)rs->P*rs->tps*4/(1024*1024));
+        proc_log("Resampler: P=%d Q=%d tps=%d (%.1f MB)\n",
+                 rs->P, rs->Q, rs->tps,
+                 (double)rs->P*rs->tps*4/(1024*1024));
+    }
 
     int BLOCK_BASE = 65536;
     /* Round block size down to multiple of Q to ensure clean block boundaries */
@@ -1611,7 +2285,10 @@ static int copy_resample(SeqReader *sr, FILE *fout,
         done+=(uint64_t)gf; left-=(uint64_t)gf;
         progress_print(label,done,in_frames);
     }
-    free(ibuf);free(mono);free(obuf);resamp_free(rs);
+    free(ibuf);free(mono);free(obuf);
+    /* Writing split parts: keep the resampler for the next part */
+    if(_prog_split_active && !g_cancel) g_rs_carry = rs;
+    else resamp_free(rs);
     progress_done();
     return g_cancel ? 2 : 0;
 }
@@ -1631,20 +2308,30 @@ static int copy_ddc(SeqReader *sr, FILE *fout,
                           target_fs != intermediate_fs);
     int do_b = (out_ch==4 || ochan==OUT_CH2);
 
+    /* Next split part: continue with the previous part's filter, mixer and
+       resampler state instead of starting again from zero */
+    int resumed = g_ddc_carry.active;
+    float *hf=NULL, *dly_aI=NULL, *dly_aQ=NULL, *dly_bI=NULL, *dly_bQ=NULL;
+    if(resumed){
+        hf=g_ddc_carry.hf; dly_aI=g_ddc_carry.aI; dly_aQ=g_ddc_carry.aQ;
+        dly_bI=g_ddc_carry.bI; dly_bQ=g_ddc_carry.bQ;
+    } else {
     /* Convert prototype FIR to float for speed */
-    float *hf = (float*)malloc(n_taps * sizeof(float));
+    hf = (float*)malloc(n_taps * sizeof(float));
     if(!hf){ proc_perror("malloc hf"); return -1; }
     for(int k=0; k<n_taps; k++) hf[k]=(float)h[k];
 
     /* Circular delay lines length n_taps — eliminates memmove per sample */
-    float *dly_aI = (float*)calloc(n_taps, sizeof(float));
-    float *dly_aQ = (float*)calloc(n_taps, sizeof(float));
-    float *dly_bI = (float*)calloc(n_taps, sizeof(float));
-    float *dly_bQ = (float*)calloc(n_taps, sizeof(float));
+    dly_aI = (float*)calloc(n_taps, sizeof(float));
+    dly_aQ = (float*)calloc(n_taps, sizeof(float));
+    dly_bI = (float*)calloc(n_taps, sizeof(float));
+    dly_bQ = (float*)calloc(n_taps, sizeof(float));
+    }
     int16_t *ibuf  = (int16_t*)malloc(COPY_BUF_FRAMES*(size_t)in_ch*2);
     int16_t *obuf  = (int16_t*)malloc(((size_t)COPY_BUF_FRAMES/D+4)*(size_t)out_ch*2);
     if(!dly_aI||!dly_aQ||!dly_bI||!dly_bQ||!ibuf||!obuf){
         proc_perror("malloc ddc");
+        if(resumed){ free(ibuf);free(obuf); carry_state_free(); return -1; }
         free(hf);free(dly_aI);free(dly_aQ);free(dly_bI);free(dly_bQ);
         free(ibuf);free(obuf); return -1;
     }
@@ -1653,13 +2340,16 @@ static int copy_ddc(SeqReader *sr, FILE *fout,
     Resampler *poly_rs = NULL;
     int16_t   *rbuf    = NULL;
     if(do_post_resamp){
-        poly_rs = resamp_create(intermediate_fs, target_fs, 80.0f);
+        poly_rs = resumed ? g_ddc_carry.poly_rs
+                          : resamp_create(intermediate_fs, target_fs, 80.0f);
         if(!poly_rs){ proc_perror("resamp_create");
             free(hf);free(dly_aI);free(dly_aQ);free(dly_bI);free(dly_bQ);
             free(ibuf);free(obuf); return -1; }
         int rbuf_max = (int)((uint64_t)(COPY_BUF_FRAMES/D + 4)
                      * (uint64_t)poly_rs->P / (uint64_t)poly_rs->Q + poly_rs->P + 8);
         rbuf = (int16_t*)malloc((size_t)rbuf_max * (size_t)out_ch * 2);
+        if(!rbuf && resumed){ proc_perror("malloc rbuf");
+            free(ibuf);free(obuf); carry_state_free(); return -1; }
         if(!rbuf){ proc_perror("malloc rbuf"); resamp_free(poly_rs);
             free(hf);free(dly_aI);free(dly_aQ);free(dly_bI);free(dly_bQ);
             free(ibuf);free(obuf); return -1; }
@@ -1672,10 +2362,19 @@ static int copy_ddc(SeqReader *sr, FILE *fout,
      * 1.25 MHz) that appears as sidebands in the DDC output spectrum.
      * Requiring the block to be divisible by D*Q (where Q is the resampler's
      * downsample factor) guarantees both stages see a whole number of cycles. */
+    double resume_dc=g_ddc_carry.dc, resume_ds=g_ddc_carry.ds;
+    int resume_head=g_ddc_carry.head, resume_phase=g_ddc_carry.phase;
+    int resume_skip=g_ddc_carry.skip_out;
+    uint64_t resume_renorm=g_ddc_carry.renorm_ctr;
+    if(resumed) memset(&g_ddc_carry,0,sizeof(g_ddc_carry)); /* state now owned here */
     int rs_Q = do_post_resamp ? poly_rs->Q : 1;
     int align = D * rs_Q;
     int BUF = (COPY_BUF_FRAMES / align) * align;
     if(BUF < align) BUF = align;
+    /* Guard: ibuf/obuf hold COPY_BUF_FRAMES input frames. If D*Q is ever larger
+       than that (unusual rate combinations), fall back to a block that fits
+       rather than reading past the end of the buffers. */
+    if(BUF > COPY_BUF_FRAMES) BUF = (COPY_BUF_FRAMES / D) * D;
 
     /* Running phase rotation: dc+j*ds = e^{j*phi}, step by delta_phi each sample */
     double dc=1.0, ds=0.0;
@@ -1687,6 +2386,12 @@ static int copy_ddc(SeqReader *sr, FILE *fout,
      * suppress the first n_taps output samples which are computed
      * partly from the zero-initialised delay line. */
     int skip_out = (warmup_frames == 0) ? (n_taps + D - 1) / D : 0;
+    if(resumed){
+        /* Continue exactly where the previous part stopped: same mixer phase,
+           decimation position and filter contents, and no startup discard */
+        dc=resume_dc; ds=resume_ds; head=resume_head; phase=resume_phase;
+        renorm_ctr=resume_renorm; skip_out=resume_skip;
+    }
 
     /* DC blocker disabled — the IIR highpass was applying at the input
      * sample rate and its cutoff/phase response was interacting with the
@@ -1836,9 +2541,19 @@ static int copy_ddc(SeqReader *sr, FILE *fout,
         done+=gf; left-=gf;
         progress_print(label,done,in_frames);
     }
-    resamp_free(poly_rs); free(rbuf);
-    free(hf);free(dly_aI);free(dly_aQ);free(dly_bI);free(dly_bQ);
-    free(ibuf);free(obuf);
+    free(rbuf); free(ibuf); free(obuf);
+    if(_prog_split_active && !g_cancel){
+        /* Writing split parts: keep everything for the next part */
+        g_ddc_carry.active=1;
+        g_ddc_carry.hf=hf; g_ddc_carry.aI=dly_aI; g_ddc_carry.aQ=dly_aQ;
+        g_ddc_carry.bI=dly_bI; g_ddc_carry.bQ=dly_bQ;
+        g_ddc_carry.head=head; g_ddc_carry.phase=phase; g_ddc_carry.skip_out=skip_out;
+        g_ddc_carry.dc=dc; g_ddc_carry.ds=ds; g_ddc_carry.renorm_ctr=renorm_ctr;
+        g_ddc_carry.poly_rs=poly_rs;
+    } else {
+        resamp_free(poly_rs);
+        free(hf);free(dly_aI);free(dly_aQ);free(dly_bI);free(dly_bQ);
+    }
     progress_done();
     return g_cancel ? 2 : 0;
 }
@@ -1883,6 +2598,12 @@ static int copy_passthrough(SeqReader *sr, FILE *fout,
     return g_cancel ? 2 : 0;
 }
 
+/* SDR Console output mode flag — declared here so sdr_process_args can set it */
+static BOOL g_sdrconsole_rf64 = TRUE; /* TRUE=RF64 single file, FALSE=standard sequential WAV */
+/* HDSDR split mode: 0=Split at 2GB, 1=Split at 4GB, 2=RF64 no split */
+static int g_winrad_mode = 2;   /* always RF64 (split options removed) */
+/* SDR# always outputs RF64 (single file, no splitting) */
+
 /* ------------------------------------------------------------------ */
 /*  Print usage                                                        */
 /* ------------------------------------------------------------------ */
@@ -1891,6 +2612,11 @@ static int sdr_process_args(int argc, char *argv[])
     if(argc<3){ /* usage not shown in GUI */; return 1; }
 
     const char *inpath = argv[1];
+    /* SDR Console RF64 choice for THIS job, taken from its own command line
+       ("sdrconsolerf64" or "sdrconsole") so queued batch jobs keep their setting */
+    int job_sdrc_rf64 = g_sdrconsole_rf64 ? 1 : 0;
+    /* Same for the HDSDR split mode ("winrad2gb" / "winrad4gb" / "winradrf64") */
+    int job_winrad_mode = g_winrad_mode;
 
     /* ── Parse positional args and options ── */
     int      do_convert  = 0;
@@ -1904,6 +2630,7 @@ static int sdr_process_args(int argc, char *argv[])
     int      ochan_set   = 0;           /* user explicitly set ch1/ch2 */
     int      out_bps_override = 0;      /* 0=auto, 16 or 24=forced via --24bit */
     char     outdir_override[512]={0}; /* custom output directory via --outdir */
+    char     label_override[128]={0};  /* optional filename label prefix via --label */
 
     /* Second arg: HHMMSS/HHMM start time, --convert, or start of options */
     if(strcmp(argv[2],"--convert")==0){
@@ -1970,13 +2697,25 @@ static int sdr_process_args(int argc, char *argv[])
             if(dl>0 && outdir_override[dl-1]!='\\' && outdir_override[dl-1]!='/')
                 strcat(outdir_override,"\\");
         }
-        else if(strcmp(argv[i],"linrad"    )==0) out_fmt=FMT_LINRAD;
-        else if(strcmp(argv[i],"wavviewdx" )==0) out_fmt=FMT_WAVVIEWDX;
-        else if(strcmp(argv[i],"sdruno"    )==0) out_fmt=FMT_SDRUNO;
-        else if(strcmp(argv[i],"sdrsharp"  )==0) out_fmt=FMT_SDRSHARP;
-        else if(strcmp(argv[i],"sdrconnect")==0) out_fmt=FMT_SDRCONNECT;
-        else if(strcmp(argv[i],"perseus"   )==0) out_fmt=FMT_PERSEUS;
-        else if(strcmp(argv[i],"jaguar"    )==0) out_fmt=FMT_JAGUAR;
+        else if(strcmp(argv[i],"--label")==0 && i+1<argc){
+            i++;
+            snprintf(label_override,sizeof(label_override),"%s",argv[i]);
+        }
+        else if(strcmp(argv[i],"linrad"      )==0) out_fmt=FMT_LINRAD;
+        else if(strcmp(argv[i],"wavviewdx"   )==0) out_fmt=FMT_WAVVIEWDX;
+        else if(strcmp(argv[i],"sdruno"      )==0) out_fmt=FMT_SDRUNO;
+        else if(strcmp(argv[i],"sdrsharp"    )==0) out_fmt=FMT_SDRSHARP;
+        else if(strcmp(argv[i],"sdrsharprf64")==0) out_fmt=FMT_SDRSHARP;
+        else if(strcmp(argv[i],"sdrsharpseq" )==0) out_fmt=FMT_SDRSHARP; /* legacy: now always RF64 */
+        else if(strcmp(argv[i],"sdrconnect"  )==0) out_fmt=FMT_SDRCONNECT;
+        else if(strcmp(argv[i],"perseus"     )==0) out_fmt=FMT_PERSEUS;
+        else if(strcmp(argv[i],"jaguar"      )==0) out_fmt=FMT_JAGUAR;
+        else if(strcmp(argv[i],"sdrconsole"  )==0){out_fmt=FMT_SDRCONSOLE;job_sdrc_rf64=0;}
+        else if(strcmp(argv[i],"sdrconsolerf64")==0){out_fmt=FMT_SDRCONSOLE;job_sdrc_rf64=1;}
+        else if(strcmp(argv[i],"winrad"      )==0) out_fmt=FMT_WINRAD;
+        else if(strcmp(argv[i],"winrad2gb"   )==0){out_fmt=FMT_WINRAD;job_winrad_mode=0;}
+        else if(strcmp(argv[i],"winrad4gb"   )==0){out_fmt=FMT_WINRAD;job_winrad_mode=1;}
+        else if(strcmp(argv[i],"winradrf64"  )==0){out_fmt=FMT_WINRAD;job_winrad_mode=2;}
         else if(strcmp(argv[i],"--fmt")==0){
             /* --fmt <format> accepted for backward compatibility */
             if(i+1>=argc){ proc_log("Error: --fmt requires a format name\n");
@@ -1989,6 +2728,7 @@ static int sdr_process_args(int argc, char *argv[])
             else if(strcmp(argv[i],"sdrconnect")==0) out_fmt=FMT_SDRCONNECT;
             else if(strcmp(argv[i],"perseus"   )==0) out_fmt=FMT_PERSEUS;
             else if(strcmp(argv[i],"jaguar"    )==0) out_fmt=FMT_JAGUAR;
+            else if(strcmp(argv[i],"sdrconsole")==0) out_fmt=FMT_SDRCONSOLE;
             else{ proc_log("Error: unknown format '%s'\n",argv[i]);
                   return 1; }
         }
@@ -2021,6 +2761,7 @@ static int sdr_process_args(int argc, char *argv[])
     if(!detect_input(inpath,&rec,fin,&linrad_hdr)){
         fclose(fin); return 1; }
 
+
     /* ── Resolve output channel mode ── */
     if(!ochan_set){
         /* No --ch1/--ch2: default to dual if input is dual, single otherwise */
@@ -2039,6 +2780,11 @@ static int sdr_process_args(int argc, char *argv[])
         /* Silently treat as ch1 for single-tuner */
         ochan=OUT_CH1;
     }
+
+    /* HDSDR and SDR Console output are always a single RF64 file
+       (file-splitting options removed) */
+    job_sdrc_rf64 = 1;
+    job_winrad_mode = 2;
 
     /* ── Resolve output format ── */
     int out_is_dual=(ochan==OUT_DUAL);
@@ -2069,7 +2815,8 @@ static int sdr_process_args(int argc, char *argv[])
     /* ── Format name strings (used in messages below) ── */
     const char *fmt_names[]={"Linrad raw","WavViewDX raw","SDRuno WAV",
                               "SDR Connect WAV","Perseus WAV","Jaguar WAV",
-                              "SDRSharp WAV","Unknown"};
+                              "SDRSharp WAV","SDR Console WAV",
+                              "HDSDR/Winrad WAV","Unknown"};
 
     /* Validate: same input and output format with no meaningful operation.
      *
@@ -2083,10 +2830,17 @@ static int sdr_process_args(int argc, char *argv[])
      *
      * If truly nothing to do (same format, no trim, no DDC, no extraction):
      * print an informational message and exit cleanly. */
-    if(do_convert && !do_ddc && out_fmt == rec.fmt){
+    /* Count --seq args in this job's argv — g_seq_count reflects the GUI's
+       current state which may differ from the job (e.g. batch run after the
+       user loaded a different file). Rebuild from argv before the noop check. */
+    int argv_seq_count = 0;
+    for(int i=opt_start; i<argc; i++)
+        if(strcmp(argv[i],"--seq")==0 && i+1<argc){ argv_seq_count++; i++; }
+
+    if(do_convert && !do_ddc && out_fmt == rec.fmt && out_fmt_req == rec.fmt){
         if(rec.tuner == TUNER_DUAL && ochan != OUT_DUAL){
             /* Channel extraction from dual to single  -  valid, no message needed */
-        } else if(g_seq_count > 0){
+        } else if(argv_seq_count > 0){
             /* Sequential join requested  -  proceed even if same format */
         } else {
             proc_log("Note: input and output are the same format (%s) with no trim, DDC,\n"
@@ -2101,7 +2855,8 @@ static int sdr_process_args(int argc, char *argv[])
     proc_log("Format      : %s\n",fmt_names[rec.fmt]);
     proc_log("Tuner       : %s\n",rec.tuner==TUNER_DUAL?"Dual (IA,QA,IB,QB)":"Single (I,Q)");
     proc_log("Sample rate : %d Hz\n",rec.sample_rate);
-    proc_log("Bits/sample : %d\n", rec.bits_per_sample>0 ? rec.bits_per_sample : 16);
+    proc_log("Bits/sample : %d%s\n", rec.bits_per_sample>0 ? rec.bits_per_sample : 16,
+             (rec.audio_format==3) ? " (IEEE float)" : "");
     proc_log("Centre freq : %d Hz = %.3f kHz\n",rec.centre_freq_hz,rec.centre_freq_hz/1000.0);
     proc_log("Start time  : %04d-%02d-%02d %02d:%02d:%02d UTC\n",
            rec.year,rec.month,rec.day,rec.hour,rec.minute,rec.second);
@@ -2111,11 +2866,12 @@ static int sdr_process_args(int argc, char *argv[])
     proc_log("Data bytes  : %llu  bps=%d  ch=%d  -> %llu frames\n",
              (unsigned long long)rec.data_bytes, bytes_per_samp,
              rec.num_channels, (unsigned long long)total_frames_in_file);
+
     uint64_t total_secs=total_frames_in_file/(uint64_t)rec.sample_rate;
     proc_log("Duration    : %llu s\n",(unsigned long long)total_secs);
     proc_log("Output mode : %s -> %s\n",
            ochan==OUT_DUAL?"Dual-tuner":ochan==OUT_CH1?"Tuner A (ch1)":"Tuner B (ch2)",
-           fmt_names[out_fmt]);
+           fmt_names[out_fmt_req]);
 
     /* ── Resolve trim / convert times ── */
     int64_t file_epoch = rec.epoch;
@@ -2292,8 +3048,41 @@ static int sdr_process_args(int argc, char *argv[])
                 trim_sh,trim_sm,trim_ss,
                 ddc_cf_hz,out_fmt);
             break;
+        case FMT_SDRCONSOLE:
+            /* RF64 single file: no seq index; standard: starts at 000 */
+            build_sdrconsole_filename(outbase,sizeof(outbase),
+                out_year,out_month,out_day,
+                trim_sh,trim_sm,trim_ss,
+                ddc_cf_hz,
+                job_sdrc_rf64 ? -1 : 0);
+            break;
+        case FMT_WINRAD:
+            /* Always a fresh name — never the input's name, which may carry
+               an old label or the wrong time/frequency after trim/DDC */
+            build_winrad_filename(outbase,sizeof(outbase),
+                out_year,out_month,out_day,
+                trim_sh,trim_sm,trim_ss,
+                ddc_cf_hz);
+            break;
         default: outbase[0]='\0'; break;
     }
+
+    /* Apply label prefix if set: replace spaces and invalid filename chars with underscores */
+    if(label_override[0] && outbase[0]){
+        char lbl[128];
+        strncpy(lbl,label_override,sizeof(lbl)-1); lbl[sizeof(lbl)-1]='\0';
+        for(char *p=lbl;*p;p++)
+            if(*p==' '||*p=='\\'||*p=='/'||*p==':'||*p=='*'||*p=='?'||
+               *p=='"'||*p=='<'||*p=='>'||*p=='|') *p='_';
+        /* Label goes at the END of the name (before the extension), so the
+           name still starts with the pattern other programs look for */
+        char tmp[512];
+        const char *ext=strrchr(outbase,'.');
+        if(ext) snprintf(tmp,sizeof(tmp),"%.*s_%s%s",(int)(ext-outbase),outbase,lbl,ext);
+        else    snprintf(tmp,sizeof(tmp),"%s_%s",outbase,lbl);
+        strncpy(outbase,tmp,sizeof(outbase)-1); outbase[sizeof(outbase)-1]='\0';
+    }
+
     if(outdir_override[0])
         snprintf(outpath,sizeof(outpath),"%s%s",outdir_override,outbase);
     else
@@ -2324,51 +3113,14 @@ static int sdr_process_args(int argc, char *argv[])
         }
     }
 
-    /* Check if output file already exists — ask user via main thread */
-    {
-        FILE *ftest=fopen(outpath,"rb");
-        if(ftest){
-            fclose(ftest);
-            wchar_t *wpath=(wchar_t*)malloc(512*sizeof(wchar_t));
-            if(wpath){
-                MultiByteToWideChar(CP_UTF8,0,outpath,-1,wpath,512);
-                /* SendMessage is synchronous — blocks until user responds */
-                LRESULT r=SendMessageW(g_proc_hwnd,WM_CONFIRM_OW,0,(LPARAM)wpath);
-                /* wpath is freed by the handler */
-                if(r==IDRETRY){
-                    /* Auto-rename: insert (1),(2)... before extension */
-                    char base[480], ext[32]=""; int n=1;
-                    char *dot=strrchr(outpath,'.');
-                    if(dot){ strncpy(ext,dot,31); ext[31]='\0'; *dot='\0'; }
-                    strncpy(base,outpath,479); base[479]='\0';
-                    do {
-                        snprintf(outpath,512,"%s (%d)%s",base,n++,ext);
-                    } while(n<100 && (ftest=fopen(outpath,"rb")) && !fclose(ftest));
-                    proc_log("Renamed output: %s\n",outpath);
-                } else if(r!=IDYES){
-                    proc_log("Skipped - output file already exists.\n");
-                    fclose(fin); free(fir_h); return 1; /* 1 = skip, batch continues */
-                }
-            }
-        }
-    }
     proc_log("Output file : %s\n",outpath);
     proc_log_ts("Starting.\n");
 
     /* ── Build SeqReader from main input + any --seq files ── */
-    /* Rebuild g_seq_paths from --seq arguments in argv so batch jobs use
-       their own sequence list rather than whatever the GUI last loaded. */
-    g_seq_count = 0;
-    for(int i=opt_start; i<argc; i++){
-        if(strcmp(argv[i],"--seq")==0 && i+1<argc){
-            i++;
-            if(g_seq_count < SEQ_MAX-1){
-                MultiByteToWideChar(CP_UTF8,0,argv[i],-1,
-                    g_seq_paths[g_seq_count],MAX_PATH);
-                g_seq_count++;
-            }
-        }
-    }
+    /* Sequence files come only from this job's own --seq arguments. The GUI's
+       g_seq_paths/g_seq_count are NOT touched: they belong to the window's list,
+       and overwriting them from a batch job left the window holding another
+       job's files, which a later Run would then silently join. */
     SeqReader sr; memset(&sr,0,sizeof(sr));
     /* First file is always inpath (already open as fin) */
     /* inpath is char* - convert to wchar_t */
@@ -2376,10 +3128,13 @@ static int sdr_process_args(int argc, char *argv[])
     sr.count=1; sr.in_ch=rec.num_channels; sr.sample_rate=rec.sample_rate;
     sr.data_offset=rec.data_offset; sr.cur=0; sr.fp=NULL; sr.last_logged=-1;
     sr.bytes_per_samp = (rec.bits_per_sample>0) ? (rec.bits_per_sample/8) : 2;
-    /* Add sequence files from g_seq_paths (now populated from argv --seq) */
-    for(int si=0;si<g_seq_count && sr.count<SEQ_MAX;si++){
-        wcsncpy(sr.paths[sr.count],g_seq_paths[si],MAX_PATH-1);
-        sr.count++;
+    /* Add sequence files from this job's --seq arguments */
+    for(int i=opt_start; i<argc && sr.count<SEQ_MAX; i++){
+        if(strcmp(argv[i],"--seq")==0 && i+1<argc){
+            i++;
+            MultiByteToWideChar(CP_UTF8,0,argv[i],-1,sr.paths[sr.count],MAX_PATH);
+            sr.count++;
+        }
     }
     if(sr.count > 1)
         proc_log("Sequence    : %d files\n", sr.count);
@@ -2432,23 +3187,6 @@ static int sdr_process_args(int argc, char *argv[])
         proc_log("Error seeking to start frame.\n");
         free(fir_h); return 1; }
 
-    /* ── Open output ── */
-    FILE *fout=fopen(outpath,"wb");
-    if(!fout){
-        proc_log("Error creating '%s': %s\n",outpath,strerror(errno));
-        /* Show a visible error dialog — fopen can silently fail when the
-         * output file is locked by another application (e.g. SDR#). */
-        wchar_t *wmsg=(wchar_t*)malloc(640*sizeof(wchar_t));
-        if(wmsg){
-            _snwprintf(wmsg,640,
-                L"Cannot create output file:\n\n%S\n\n%S\n\n"
-                L"The file may be open in another application (e.g. SDR#).\n"
-                L"Close it there and try again.",
-                outpath, strerror(errno));
-            SendMessageW(g_proc_hwnd,WM_ERRMSG,0,(LPARAM)wmsg);
-        }
-        free(fir_h); seq_close(&sr); return 1; }
-
     /* ── Write output header ── */
     int64_t ds64_pos=-1, data_sz32_pos=-1;
     int use_rf64=0;
@@ -2489,7 +3227,20 @@ static int sdr_process_args(int argc, char *argv[])
     int need_split = 0;
     uint64_t split_max_data = 0xFFFFFFFFULL - 216; /* max data bytes per part (RIFF limit minus largest header) */
     uint64_t split_max_frames = 0;
-    if(out_fmt==FMT_PERSEUS||out_fmt==FMT_JAGUAR||out_fmt==FMT_SDRUNO){
+    /* SDRsharp always RF64 — never splits. SDRuno splits at 4GB. */
+    int sdruno_splits = (out_fmt==FMT_SDRUNO && out_fmt_req!=FMT_SDRSHARP);
+    /* HDSDR split mode: 0=2GB, 1=4GB, 2=RF64 (no Raw) */
+    int winrad_mode = (out_fmt==FMT_WINRAD) ? job_winrad_mode : -1;
+    int winrad_splits = (out_fmt==FMT_WINRAD && winrad_mode < 2);
+    if(winrad_splits){
+        /* 2GB threshold for mode 0, 4GB for mode 1 */
+        if(winrad_mode==0) split_max_data = 0x7FFFFFFFULL - 216;
+    }
+    /* SDR Console standard WAV (RF64 unticked): split at 4 GB like SDR Console's own
+       numbered recordings. Larger margin: ~2 KB auxi header + LIST chunk after the data. */
+    int sdrc_splits = (out_fmt==FMT_SDRCONSOLE && !job_sdrc_rf64);
+    if(sdrc_splits) split_max_data = 0xFFFFFFFFULL - 8192;
+    if(out_fmt==FMT_PERSEUS||out_fmt==FMT_JAGUAR||sdruno_splits||winrad_splits||sdrc_splits){
         uint64_t expected_bytes = out_frames_actual*(uint64_t)out_ch*(uint64_t)(out_bps/8);
         if(expected_bytes > split_max_data){
             need_split = 1;
@@ -2497,8 +3248,33 @@ static int sdr_process_args(int argc, char *argv[])
             /* Round down to whole seconds */
             uint64_t out_sr = need_resamp?(uint64_t)resamp_target:(uint64_t)rec.sample_rate;
             if(out_sr>0) split_max_frames = (split_max_frames/out_sr)*out_sr;
-            proc_log("Output exceeds 4 GB - will be split into parts of %llu frames.\n",
+            proc_log("Output exceeds size limit - will be split into parts of %llu frames.\n",
                      (unsigned long long)split_max_frames);
+        }
+    }
+
+    /* For multi-file sequences, in_frames was extended after out_frames/out_data_bytes/
+     * need_split were first computed.  Recompute them all now with the correct frame count. */
+    if(do_convert && sr.count > 1){
+        out_frames = do_ddc
+            ? (uint64_t)((double)in_frames * (double)fs_out / rec.sample_rate + 0.5)
+            : in_frames;
+        out_frames_actual = out_frames;
+        if(need_resamp && rec.sample_rate > 0)
+            out_frames_actual = (uint64_t)((double)out_frames * (double)resamp_target
+                                 / (double)rec.sample_rate + 0.5);
+        out_data_bytes = out_frames_actual*(uint64_t)out_ch*(uint64_t)(out_bps/8);
+        /* Re-evaluate split requirement with correct combined size */
+        need_split = 0;
+        if(out_fmt==FMT_PERSEUS||out_fmt==FMT_JAGUAR||sdruno_splits||winrad_splits||sdrc_splits){
+            if(out_data_bytes > split_max_data){
+                need_split = 1;
+                split_max_frames = split_max_data / ((uint64_t)out_ch*(uint64_t)(out_bps/8));
+                uint64_t out_sr2 = need_resamp?(uint64_t)resamp_target:(uint64_t)rec.sample_rate;
+                if(out_sr2>0) split_max_frames = (split_max_frames/out_sr2)*out_sr2;
+                proc_log("Output exceeds size limit (seq join) - split into parts of %llu frames.\n",
+                         (unsigned long long)split_max_frames);
+            }
         }
     }
 
@@ -2515,6 +3291,60 @@ static int sdr_process_args(int argc, char *argv[])
         }
     }
 
+    /* ── Open output ──
+     * Only a single-file output is written to outpath. A split output writes its own
+     * part files (each with its own overwrite check), so outpath is neither checked nor
+     * created — otherwise an existing file of the same name (e.g. an earlier RF64 output)
+     * could prompt falsely, or be deleted when the placeholder was removed afterwards. */
+    FILE *fout=NULL;
+    if(!need_split){
+        /* Check if output file already exists — ask user via main thread */
+        {
+            FILE *ftest=fopen(outpath,"rb");
+            if(ftest){
+                fclose(ftest);
+                wchar_t *wpath=(wchar_t*)malloc(512*sizeof(wchar_t));
+                if(wpath){
+                    MultiByteToWideChar(CP_UTF8,0,outpath,-1,wpath,512);
+                    /* SendMessage is synchronous — blocks until user responds */
+                    LRESULT r=SendMessageW(g_proc_hwnd,WM_CONFIRM_OW,0,(LPARAM)wpath);
+                    /* wpath is freed by the handler */
+                    if(r==IDRETRY){
+                        /* Auto-rename: insert (1),(2)... before extension */
+                        char base[480], ext[32]=""; int n=1;
+                        char *dot=strrchr(outpath,'.');
+                        if(dot){ strncpy(ext,dot,31); ext[31]='\0'; *dot='\0'; }
+                        strncpy(base,outpath,479); base[479]='\0';
+                        do {
+                            snprintf(outpath,512,"%s (%d)%s",base,n++,ext);
+                        } while(n<100 && (ftest=fopen(outpath,"rb")) && !fclose(ftest));
+                        proc_log("Renamed output: %s\n",outpath);
+                    } else if(r!=IDYES){
+                        proc_log("Skipped - output file already exists.\n");
+                        seq_close(&sr); free(fir_h); return 1; /* 1 = skip, batch continues */
+                    }
+                }
+            }
+        }
+        /* ── Open output ── */
+        fout=fopen(outpath,"wb");
+        if(!fout){
+            proc_log("Error creating '%s': %s\n",outpath,strerror(errno));
+            /* Show a visible error dialog — fopen can silently fail when the
+             * output file is locked by another application (e.g. SDR#). */
+            wchar_t *wmsg=(wchar_t*)malloc(640*sizeof(wchar_t));
+            if(wmsg){
+                _snwprintf(wmsg,640,
+                    L"Cannot create output file:\n\n%S\n\n%S\n\n"
+                    L"The file may be open in another application (e.g. SDR#).\n"
+                    L"Close it there and try again.",
+                    outpath, strerror(errno));
+                SendMessageW(g_proc_hwnd,WM_ERRMSG,0,(LPARAM)wmsg);
+            }
+            free(fir_h); seq_close(&sr); return 1; }
+
+    }
+
     int end_yy,end_mm2b,end_dd,end_hh2b,end_mi2b,end_ss2b;
     unix_to_utc(end_epoch,&end_yy,&end_mm2b,&end_dd,&end_hh2b,&end_mi2b,&end_ss2b);
 
@@ -2524,8 +3354,9 @@ static int sdr_process_args(int argc, char *argv[])
             /* For non-Linrad input, populate fields from detected metadata */
             oh.sentinel=-1;
             oh.rx_input_mode=0x26;  /* required by WavViewDX for valid Linrad file */
+            /* Genuine Linrad files store the full Unix epoch (date + time) */
             oh.timestamp=(double)start_epoch;
-            proc_log("Linrad timestamp: %.0f (Unix epoch = %02d:%02d:%02d UTC)\n",
+            proc_log("Linrad timestamp: %.0f (Unix epoch, %02d:%02d:%02d UTC)\n",
                      oh.timestamp,trim_sh,trim_sm,trim_ss);
             oh.passband_center=(double)ddc_cf_hz/1e6;
             oh.rx_rf_channels=(out_ch==4)?2:1;
@@ -2544,14 +3375,36 @@ static int sdr_process_args(int argc, char *argv[])
         case FMT_SDRUNO:
         case FMT_SDRCONNECT:
         case FMT_PERSEUS:
-        case FMT_JAGUAR: {
+        case FMT_JAGUAR:
+        case FMT_SDRCONSOLE:
+        case FMT_WINRAD: {
             if(!need_split){
                 uint32_t hdr_sr = need_resamp ? (uint32_t)resamp_target : (uint32_t)fs_out;
+                /* For SDR Console RF64, prepend "RF64:" marker so write_wav_header knows.
+                 * For SDRsharp RF64 mode, prepend "SDRSHARPRF64:" marker.
+                 * For HDSDR RF64 mode (winrad_mode==2), prepend "WINRADRF64:" marker. */
+                char sdrc_path[MAX_PATH+16];
+                const char *hdr_path = outpath;
+                if(out_fmt==FMT_SDRCONSOLE && job_sdrc_rf64){
+                    snprintf(sdrc_path,sizeof(sdrc_path),"RF64:%s",outpath);
+                    hdr_path=sdrc_path;
+                } else if(out_fmt_req==FMT_SDRSHARP){
+                    snprintf(sdrc_path,sizeof(sdrc_path),"SDRSHARPRF64:%s",outpath);
+                    hdr_path=sdrc_path;
+                } else if(out_fmt==FMT_WINRAD && job_winrad_mode==2){
+                    snprintf(sdrc_path,sizeof(sdrc_path),"WINRADRF64:%s",outpath);
+                    hdr_path=sdrc_path;
+                }
+
                 data_sz32_pos=write_wav_header(fout,out_fmt,out_data_bytes,
                     hdr_sr,(uint16_t)out_ch,(uint16_t)out_bps,(int32_t)ddc_cf_hz,
                     out_year,out_month,out_day,trim_sh,trim_sm,trim_ss,
                     end_yy,end_mm2b,end_dd,end_hh2b,end_mi2b,end_ss2b,
-                    outpath,&use_rf64,&ds64_pos);
+                    hdr_path,
+                    rec.sdrc_radio_model, rec.sdrc_radio_serial,
+                    rec.sdrc_sw_version,  rec.sdrc_created_by,
+                    rec.sdrc_internal_tag,
+                    &use_rf64,&ds64_pos);
             }
             break; }
         default: break;
@@ -2578,6 +3431,10 @@ static int sdr_process_args(int argc, char *argv[])
     int rc = 0;
     if(!need_split){
         /* ── Single file ── */
+        /* Set overall progress so ETA spans the full sequence, not just the first part */
+        _prog_offset = 0;
+        _prog_total  = in_frames;
+        _prog_start  = time(NULL);
         if(do_ddc){
             rc=copy_ddc(&sr,fout,warmup_frames,in_frames,rec.num_channels,out_ch,out_bps,
                         fir_h,n_taps,ddc_D,delta_phi,ochan,label,
@@ -2591,17 +3448,48 @@ static int sdr_process_args(int argc, char *argv[])
                                 src_idx,label);
         }
         if(rc<0) goto write_error;
-        if(out_fmt==FMT_SDRUNO||out_fmt==FMT_SDRCONNECT||
-           out_fmt==FMT_PERSEUS||out_fmt==FMT_JAGUAR){
+        /* Patch WAV header with real data size after all sequence data is written.
+           Linrad and WavViewDX are headerless raw — no WAV header to patch. */
+        if(out_fmt!=FMT_LINRAD && out_fmt!=FMT_WAVVIEWDX && data_sz32_pos>=0){
             finalise_wav(fout,use_rf64,ds64_pos,data_sz32_pos,out_ch,out_bps);
         }
+        if(out_fmt==FMT_SDRCONSOLE){
+            file_seek(fout, 0, SEEK_END); /* ensure we're at end after finalise_wav's seeks */
+            int list_sr = need_resamp ? resamp_target : (do_ddc ? fs_out : rec.sample_rate);
+            write_list_info_sdrconsole(fout,
+                (int32_t)ddc_cf_hz, list_sr,
+                out_year,out_month,out_day,trim_sh,trim_sm,trim_ss,
+                outpath, rec.sdrc_radio_model, rec.sdrc_created_by, use_rf64);
+            int64_t after_list = file_tell(fout);
+
+            /* Re-patch riff_size/RF64 header to include the LIST chunk */
+            {
+                int64_t total_with_list = after_list;
+                if(use_rf64 && ds64_pos>=0){
+                    file_seek(fout, ds64_pos, SEEK_SET);
+                    uint64_t riff_sz = (uint64_t)(total_with_list - 8);
+                    fwrite(&riff_sz, 8, 1, fout);
+
+                } else {
+                    file_seek(fout, 4, SEEK_SET);
+                    uint32_t riff_sz = (uint64_t)(total_with_list-8) > 0xFFFFFFFFULL
+                                       ? 0xFFFFFFFFU
+                                       : (uint32_t)(total_with_list-8);
+                    fwrite(&riff_sz, 4, 1, fout);
+
+                }
+                file_seek(fout, 0, SEEK_END);
+            }
+        }
         seq_close(&sr); fclose(fout); free(fir_h);
+        { int64_t rec_epoch=utc_to_unix(out_year,out_month,out_day,trim_sh,trim_sm,trim_ss);
+          set_file_time_utc(outpath,rec_epoch); }
     } else {
         /* ── Split output: write multiple files ── */
         /* Set overall progress totals so ETA spans all parts */
         _prog_offset = 0;
         _prog_total  = in_frames;
-        _prog_start  = 0; /* will be set on first progress_print call */
+        _prog_start  = time(NULL);
         uint64_t frames_left = in_frames;
         uint64_t frames_done = 0;
         int part = 1;
@@ -2610,9 +3498,25 @@ static int sdr_process_args(int argc, char *argv[])
                                                     trim_sh,trim_sm,trim_ss);
 
         uint64_t part_warmup = warmup_frames; /* only used for first part */
+        /* split_max_frames is in OUTPUT frames (whole seconds at the output rate).
+         * frames_left counts INPUT frames, so when resampling convert the part size
+         * to input frames — otherwise e.g. 1.25 MHz -> 1.6 MHz Jaguar parts come out
+         * 28% larger than the limit and overflow the 4 GB WAV header. */
+        uint64_t split_in_frames = split_max_frames;
+        if(need_resamp && resamp_target > 0)
+            split_in_frames = (split_max_frames / (uint64_t)resamp_target)
+                              * (uint64_t)rec.sample_rate;
+        else if(do_ddc && fs_out > 0)
+            /* DDC: output rate is lower, so the same conversion stops parts
+               coming out D times smaller than the limit */
+            split_in_frames = (split_max_frames / (uint64_t)fs_out)
+                              * (uint64_t)rec.sample_rate;
+        if(split_in_frames == 0) split_in_frames = split_max_frames;
+        carry_state_free();           /* never inherit state from an earlier job */
+        _prog_split_active = 1;
         while(frames_left > 0 && rc==0){
-            uint64_t part_in_frames  = frames_left < split_max_frames
-                                       ? frames_left : split_max_frames;
+            uint64_t part_in_frames  = frames_left < split_in_frames
+                                       ? frames_left : split_in_frames;
             /* Output frames for this part */
             uint64_t part_out_frames = do_ddc
                 ? (uint64_t)((double)part_in_frames*(double)fs_out/rec.sample_rate+0.5)
@@ -2627,6 +3531,19 @@ static int sdr_process_args(int argc, char *argv[])
 
             /* Build part filename */
             char part_path[MAX_PATH*3];
+            /* Helper: apply label_override to part_base in place */
+            #define APPLY_PART_LABEL(pb,pbsz) do { \
+                if(label_override[0]){ \
+                    char _lbl[128]; strncpy(_lbl,label_override,127); _lbl[127]='\0'; \
+                    for(char *_p=_lbl;*_p;_p++) \
+                        if(*_p==' '||*_p=='\\'||*_p=='/'||*_p==':'||*_p=='*'||*_p=='?'|| \
+                           *_p=='"'||*_p=='<'||*_p=='>'||*_p=='|') *_p='_'; \
+                    char _tmp[512]; const char *_ext=strrchr((pb),'.'); \
+                    if(_ext) snprintf(_tmp,sizeof(_tmp),"%.*s_%s%s",(int)(_ext-(pb)),(pb),_lbl,_ext); \
+                    else     snprintf(_tmp,sizeof(_tmp),"%s_%s",(pb),_lbl); \
+                    strncpy((pb),_tmp,(pbsz)-1); (pb)[(pbsz)-1]='\0'; } \
+            } while(0)
+
             if(out_fmt==FMT_SDRUNO){
                 /* Use timestamp-based name matching native convention */
                 char part_base[256];
@@ -2637,6 +3554,7 @@ static int sdr_process_args(int argc, char *argv[])
                     build_sdruno_filename(part_base,sizeof(part_base),
                         py,pmo,pd,ph,pmin,ps,ddc_cf_hz);
                 }
+                APPLY_PART_LABEL(part_base,sizeof(part_base));
                 /* Extract directory from outpath */
                 char outdir2[MAX_PATH*2]; outdir2[0]='\0';
                 const char *last_sep=NULL;
@@ -2644,6 +3562,38 @@ static int sdr_process_args(int argc, char *argv[])
                     if(*p=='\\'||*p=='/') last_sep=p;
                 if(last_sep){
                     size_t dlen=(size_t)(last_sep+1-outpath);
+                    if(dlen<sizeof(outdir2)){ memcpy(outdir2,outpath,dlen); outdir2[dlen]='\0'; }
+                }
+                snprintf(part_path,sizeof(part_path),"%s%s",outdir2,part_base);
+            } else if(out_fmt==FMT_SDRCONSOLE){
+                /* SDR Console standard (non-RF64) sequential: NNN suffix increments */
+                char part_base[256];
+                /* SDR Console's own sequences keep the recording start time in every
+                   name and count NNN up from 000 (matches single-file naming and Auto) */
+                build_sdrconsole_filename(part_base,sizeof(part_base),
+                    out_year,out_month,out_day,trim_sh,trim_sm,trim_ss,ddc_cf_hz,part-1);
+                APPLY_PART_LABEL(part_base,sizeof(part_base));
+                /* Extract directory from outpath */
+                char outdir2[MAX_PATH*2]; outdir2[0]='\0';
+                const char *last_sep=NULL;
+                for(const char *p=outpath;*p;p++)
+                    if(*p=='\\'||*p=='/') last_sep=p;
+                if(last_sep){
+                    size_t dlen=(size_t)(last_sep+1-outpath);
+                    if(dlen<sizeof(outdir2)){ memcpy(outdir2,outpath,dlen); outdir2[dlen]='\0'; }
+                }
+                snprintf(part_path,sizeof(part_path),"%s%s",outdir2,part_base);
+            } else if(out_fmt==FMT_WINRAD){
+                char part_base[256];
+                build_winrad_filename(part_base,sizeof(part_base),
+                    py,pmo,pd,ph,pmin,ps,ddc_cf_hz);
+                APPLY_PART_LABEL(part_base,sizeof(part_base));
+                char outdir2[MAX_PATH*2]; outdir2[0]='\0';
+                const char *last_sep2=NULL;
+                for(const char *p=outpath;*p;p++)
+                    if(*p=='\\'||*p=='/') last_sep2=p;
+                if(last_sep2){
+                    size_t dlen=(size_t)(last_sep2+1-outpath);
                     if(dlen<sizeof(outdir2)){ memcpy(outdir2,outpath,dlen); outdir2[dlen]='\0'; }
                 }
                 snprintf(part_path,sizeof(part_path),"%s%s",outdir2,part_base);
@@ -2664,6 +3614,30 @@ static int sdr_process_args(int argc, char *argv[])
             int ey2,em2,ed2,eh2,emi2,es2;
             unix_to_utc(part_end_epoch,&ey2,&em2,&ed2,&eh2,&emi2,&es2);
 
+            /* Overwrite check for split part — same rename/skip logic as single-file */
+            { FILE *fchk=fopen(part_path,"rb");
+              if(fchk){
+                fclose(fchk);
+                wchar_t *wpp=(wchar_t*)malloc(512*sizeof(wchar_t));
+                if(wpp){
+                    MultiByteToWideChar(CP_UTF8,0,part_path,-1,wpp,512);
+                    LRESULT rr=SendMessageW(g_proc_hwnd,WM_CONFIRM_OW,0,(LPARAM)wpp);
+                    if(rr==IDRETRY){
+                        char pbase[480],pext[32]=""; int nn=1;
+                        char *pdot=strrchr(part_path,'.');
+                        if(pdot){ strncpy(pext,pdot,31); pext[31]='\0'; *pdot='\0'; }
+                        strncpy(pbase,part_path,479); pbase[479]='\0';
+                        FILE *fchk2=NULL;
+                        do { snprintf(part_path,sizeof(part_path),"%s (%d)%s",pbase,nn++,pext);
+                        } while(nn<100 && (fchk2=fopen(part_path,"rb")) && !fclose(fchk2));
+                        proc_log("Renamed part: %s\n",part_path);
+                    } else if(rr!=IDYES){
+                        proc_log("Skipped part %d.\n",part); rc=1; break;
+                    }
+                }
+              }
+            }
+
             /* Open part file */
             FILE *fpart=fopen(part_path,"wb");
             if(!fpart){
@@ -2682,7 +3656,11 @@ static int sdr_process_args(int argc, char *argv[])
                 hdr_sr2,(uint16_t)out_ch,(uint16_t)out_bps,(int32_t)ddc_cf_hz,
                 py,pmo,pd,ph,pmin,ps,
                 ey2,em2,ed2,eh2,emi2,es2,
-                part_path,&part_rf64,&part_ds64);
+                part_path,
+                rec.sdrc_radio_model, rec.sdrc_radio_serial,
+                rec.sdrc_sw_version,  rec.sdrc_created_by,
+                rec.sdrc_internal_tag,
+                &part_rf64,&part_ds64);
 
             /* Write data */
             if(do_ddc){
@@ -2698,7 +3676,33 @@ static int sdr_process_args(int argc, char *argv[])
                                     src_idx,label);
             }
             finalise_wav(fpart,part_rf64,part_ds64,part_ds32,out_ch,out_bps);
+            if(out_fmt==FMT_SDRCONSOLE){
+                file_seek(fpart, 0, SEEK_END); /* ensure we're at end after finalise_wav's seeks */
+                int p_y,p_mo,p_d,p_h,p_mi,p_s;
+                unix_to_utc(part_epoch,&p_y,&p_mo,&p_d,&p_h,&p_mi,&p_s);
+                write_list_info_sdrconsole(fpart,
+                    (int32_t)ddc_cf_hz, (int)hdr_sr2,
+                    p_y,p_mo,p_d,p_h,p_mi,p_s,
+                    part_path, rec.sdrc_radio_model, rec.sdrc_created_by, part_rf64);
+                /* Re-patch riff_size/RF64 header to include the LIST chunk */
+                {
+                    int64_t total_with_list = file_tell(fpart);
+                    if(part_rf64 && part_ds64>=0){
+                        file_seek(fpart, part_ds64, SEEK_SET);
+                        uint64_t riff_sz = (uint64_t)(total_with_list - 8);
+                        fwrite(&riff_sz, 8, 1, fpart);
+                    } else {
+                        file_seek(fpart, 4, SEEK_SET);
+                        uint32_t riff_sz = (uint64_t)(total_with_list-8) > 0xFFFFFFFFULL
+                                           ? 0xFFFFFFFFU
+                                           : (uint32_t)(total_with_list-8);
+                        fwrite(&riff_sz, 4, 1, fpart);
+                    }
+                    file_seek(fpart, 0, SEEK_END);
+                }
+            }
             fclose(fpart);
+            set_file_time_utc(part_path, part_epoch);
 
             frames_done += part_in_frames;
             frames_left -= part_in_frames;
@@ -2706,25 +3710,30 @@ static int sdr_process_args(int argc, char *argv[])
             part_epoch  += (int64_t)(part_out_frames/out_sr);
             part++;
         }
+        _prog_split_active = 0;
+        carry_state_free();           /* release the last part's carried state */
+        progress_done();
         _prog_total = 0; _prog_offset = 0; /* reset for next job */
         if(rc<0) goto write_error;
-        seq_close(&sr); fclose(fout); free(fir_h);
-        /* Remove the zero-byte placeholder file opened initially.
-           For SDRuno, part 1 shares the same name as outpath, so skip. */
-        if(out_fmt!=FMT_SDRUNO)
-            remove(outpath);
+        seq_close(&sr); free(fir_h);
+        /* outpath is not opened for split output, so there is no placeholder to remove. */
     }
     if(rc==2){
         proc_log_ts("Cancelled. Partial output: %s\n",outpath);
         return 2;
+    }
+    if(rc==1){
+        /* A split part was skipped at the overwrite prompt — report as skipped, not done */
+        proc_log_ts("Skipped.\n");
+        return 1;
     }
     proc_log_ts("Done. Output: %s\n",outpath);
     return 0;
 
 write_error:
     proc_log_ts("Fatal write error — removing partial output.\n");
-    seq_close(&sr); fclose(fout); free(fir_h);
-    remove(outpath);
+    seq_close(&sr); free(fir_h);
+    if(fout){ fclose(fout); remove(outpath); }
     return 1;
 }
 
@@ -2740,32 +3749,43 @@ write_error:
 /* ------------------------------------------------------------------ */
 /*  Colours                                                           */
 /* ------------------------------------------------------------------ */
-#define CLR_BG          GetSysColor(COLOR_BTNFACE)
-#define CLR_BG2         GetSysColor(COLOR_BTNFACE)
-#define CLR_EDIT_BG     GetSysColor(COLOR_WINDOW)
-#define CLR_TEXT        GetSysColor(COLOR_BTNTEXT)
-#define CLR_TEXT_DIM    GetSysColor(COLOR_GRAYTEXT)
-#define CLR_ACCENT      RGB(0,   120, 215)   /* Windows blue */
-#define CLR_ACCENT_HOT  RGB(0,   150, 255)
-#define CLR_ACCENT_DIM  RGB(0,    80, 160)
-#define CLR_HEADER_BG   GetSysColor(COLOR_BTNFACE)
-#define CLR_HEADER_TEXT GetSysColor(COLOR_BTNTEXT)
-#define CLR_SEP         GetSysColor(COLOR_BTNSHADOW)
+/* ── Dark theme palette ── */
+#define CLR_BG          RGB( 32,  32,  32)   /* main window background */
+#define CLR_CARD        RGB( 42,  42,  42)   /* section card background */
+#define CLR_CARD_BORDER RGB(120, 135, 160)   /* card border — bright */
+#define CLR_BG2         CLR_BG
+#define CLR_EDIT_BG     RGB( 22,  26,  32)   /* edit box background */
+#define CLR_TEXT        RGB(220, 225, 232)   /* primary text */
+#define CLR_TEXT_DIM    RGB(200, 208, 220)   /* unselected radio — light */
+#define CLR_TEXT_SEL    RGB(235, 195,  70)   /* selected radio — lighter gold */
+#define CLR_TEXT_INFO   RGB(120, 230, 215)   /* recording info — bright teal */
+#define CLR_GROUP_LABEL RGB(110, 170, 230)   /* groupbox titles — lighter blue */
+#define CLR_STRIPE      RGB( 50,  90, 150)   /* left accent stripe — muted blue */
+#define CLR_ACCENT      RGB(  0, 120, 215)   /* Windows 11 blue */
+#define CLR_ACCENT_HOT  RGB( 28, 145, 240)
+#define CLR_ACCENT_DIM  RGB(  0,  80, 160)
+#define CLR_HEADER_BG   CLR_BG
+#define CLR_HEADER_TEXT CLR_TEXT
+#define CLR_SEP         RGB( 55,  61,  72)
 /* Run / Pause / Resume / Cancel */
-#define CLR_RUN_BG      RGB(0,   160, 100)   /* green  — idle */
-#define CLR_RUN_HOT     RGB(0,   185, 118)
-#define CLR_PAUSE_BG    RGB(200, 110, 0  )   /* amber  — running */
-#define CLR_PAUSE_HOT   RGB(220, 130, 0  )
-#define CLR_RESUME_BG   RGB(0,   120, 215)   /* blue   — paused */
-#define CLR_RESUME_HOT  RGB(0,   140, 240)
+#define CLR_RUN_BG      RGB(  0,  85,  30)   /* green  — idle */
+#define CLR_RUN_HOT     RGB( 45, 160,  45)
+#define CLR_FAIL_BG     RGB(185,  38,  38)   /* red    — last run failed */
+#define CLR_FAIL_HOT    RGB(210,  50,  50)
+#define CLR_PAUSE_BG    RGB(200, 110,   0)   /* amber  — running */
+#define CLR_PAUSE_HOT   RGB(220, 130,   0)
+#define CLR_RESUME_BG   RGB(  0, 120, 215)   /* blue   — paused */
+#define CLR_RESUME_HOT  RGB( 28, 145, 240)
 #define CLR_RUN_TEXT    RGB(255, 255, 255)
-#define CLR_CANCEL_BG       RGB(185, 38,  38)
-#define CLR_CANCEL_HOT      RGB(210, 50,  50)
-#define CLR_CANCEL_DIS_BG   RGB(50,  53,  60)
-#define CLR_CANCEL_DIS_TEXT RGB(100, 104, 115)
-/* Progress bar segments */
+#define CLR_CANCEL_BG       RGB(160,  35,  35)
+#define CLR_CANCEL_HOT      RGB(210,  50,  50)
+#define CLR_CANCEL_DIS_BG   RGB( 45,  48,  56)
+#define CLR_CANCEL_DIS_TEXT RGB( 90,  95, 108)
+/* Progress bar */
+#define CLR_PROG_BG     RGB( 22,  26,  32)
+#define CLR_PROG_FG     CLR_ACCENT
 #define CLR_SEG_ON      CLR_ACCENT
-#define CLR_SEG_OFF     RGB(50,  53,  62)
+#define CLR_SEG_OFF     RGB( 45,  48,  58)
 
 /* ------------------------------------------------------------------ */
 /*  Batch job structure                                                */
@@ -2793,23 +3813,30 @@ static size_t    g_log_buf_cap= 0;     /* allocated capacity */
 static int       g_sample_rate = 0;  /* sample rate of currently loaded file */
 static int       g_fi_fmt      = -1; /* format of currently loaded file */
 static wchar_t   g_out_folder[MAX_PATH] = {0}; /* custom output folder, or empty for same as input */
-static wchar_t   g_rec_info[160] = {0};  /* recording start/end info string */
+static wchar_t   g_file_label[128]      = {0}; /* optional label prefix for output filenames */
+static wchar_t   g_rec_info[160] = L"Recording:  (no file loaded)";
 static int       g_dur_secs    = 0;   /* total recording duration in seconds */
 static BOOL      g_outfile_warn = FALSE; /* TRUE when output label shows 4GB warning */
-static wchar_t   g_sr_info[64]  = {0};  /* sample rate info string */
+static wchar_t   g_sr_info[128] = {0};  /* sample rate info string */
 
 static HINSTANCE g_hinst;
 static BOOL      g_running    = FALSE;
+static BOOL      g_run_failed = FALSE; /* TRUE if last run ended with an error */
 static BOOL      g_batch_run  = FALSE;
 static HANDLE    g_thread     = NULL;
 static HANDLE    g_hprocess   = NULL;
 static volatile BOOL g_cancel = FALSE;  /* set to TRUE to abort processing thread */
 static volatile BOOL g_pause  = FALSE;  /* set to TRUE to suspend processing thread */
 static int       g_progress   = 0;
-static int       g_header_h   = 44;
-static HBRUSH    g_hbr_bg     = NULL;  /* subtle tint background */
+static BOOL      g_prog_completed = FALSE; /* bar shows "COMPLETED" until next run/cancel */
+static int       g_header_h   = 0;   /* no custom banner — standard window title bar */
+static HBRUSH g_hbr_bg   = NULL;  /* main window background brush */
+static WNDPROC g_radio_orig_proc = NULL; /* original BUTTON wndproc for subclassing */
+static HBRUSH g_hbr_card = NULL;  /* section card background brush */
+static HBRUSH g_hbr_edit = NULL;  /* edit/listbox background brush */
 static HFONT     g_font       = NULL;
 static HFONT     g_font_bold  = NULL;
+static HFONT     g_font_small = NULL; /* smaller font for button sub-text */
 static HFONT     g_font_mono  = NULL;
 static HFONT     g_font_title = NULL;
 static wchar_t   g_exedir[MAX_PATH];
@@ -2852,6 +3879,7 @@ static void update_format_controls(void);    /* forward declaration */
 static int  populate_bw_dropdown(HWND hwnd, int fs_in, int out_fmt);  /* forward declaration */
 static BOOL __attribute__((unused)) sample_rate_decimates_cleanly(int fs_in);     /* forward declaration */
 static void update_run_batch_button(void);   /* forward declaration */
+static void show_log_window(void);           /* forward declaration */
 
 static void save_settings(void)
 {
@@ -2862,16 +3890,28 @@ static void save_settings(void)
         IsBtnChecked(g_hwnd,ID_CHAN_CH1)?1:
         IsBtnChecked(g_hwnd,ID_CHAN_CH2)?2:0);
     ini_wi(L"S",L"Fmt",
-        IsFmtChecked(g_hwnd,ID_FMT_LINRAD)    ?1:
-        IsFmtChecked(g_hwnd,ID_FMT_WAVVIEWDX) ?2:
-        IsFmtChecked(g_hwnd,ID_FMT_SDRUNO)    ?3:
-        IsFmtChecked(g_hwnd,ID_FMT_SDRCONNECT)?4:
-        IsFmtChecked(g_hwnd,ID_FMT_PERSEUS)   ?5:
-        IsFmtChecked(g_hwnd,ID_FMT_JAGUAR)    ?6:
-        IsFmtChecked(g_hwnd,ID_FMT_SDRSHARP)  ?7:0);
+        IsFmtChecked(g_hwnd,ID_FMT_LINRAD)      ?1:
+        IsFmtChecked(g_hwnd,ID_FMT_WAVVIEWDX)   ?2:
+        IsFmtChecked(g_hwnd,ID_FMT_SDRUNO)      ?3:
+        IsFmtChecked(g_hwnd,ID_FMT_SDRCONNECT)  ?4:
+        IsFmtChecked(g_hwnd,ID_FMT_PERSEUS)     ?5:
+        IsFmtChecked(g_hwnd,ID_FMT_JAGUAR)      ?6:
+        IsFmtChecked(g_hwnd,ID_FMT_SDRSHARP)    ?7:
+        IsFmtChecked(g_hwnd,ID_FMT_SDRCONSOLE)  ?8:
+        IsFmtChecked(g_hwnd,ID_FMT_WINRAD)      ?9:0);
+    ini_wi(L"S",L"SdrConsoleRf64", g_sdrconsole_rf64?1:0);
     ini_wi(L"S",L"DDC", IsBtnChecked(g_hwnd,ID_DDC_CHECK)?1:0);
     GetWindowTextW(GetDlgItem(g_hwnd,ID_DDC_CENTRE),b,16); ini_ws(L"S",L"DDCcf",b);
+    /* Sync output folder from control in case the user typed without pressing Enter */
+    { wchar_t of[MAX_PATH]={0};
+      GetWindowTextW(GetDlgItem(g_hwnd,ID_OUTFOLDER_EDIT),of,MAX_PATH);
+      if(of[0]) wcsncpy(g_out_folder,of,MAX_PATH-1);
+      else g_out_folder[0]=L'\0'; }
     ini_ws(L"S",L"OutFolder",g_out_folder);
+    /* Read label directly from control — avoids stale cached value */
+    { wchar_t lbl[128]={0};
+      GetWindowTextW(GetDlgItem(g_hwnd,ID_LABEL_EDIT),lbl,128);
+      ini_ws(L"S",L"FileLabel",lbl); }
     { HWND hcb=GetDlgItem(g_hwnd,ID_DDC_BW);
       int sel=(int)SendMessageW(hcb,CB_GETCURSEL,0,0);
       if(sel>=0){
@@ -2897,13 +3937,21 @@ static void restore_settings(void)
         fmt==1?ID_FMT_LINRAD:fmt==2?ID_FMT_WAVVIEWDX:
         fmt==3?ID_FMT_SDRUNO:fmt==4?ID_FMT_SDRCONNECT:
         fmt==5?ID_FMT_PERSEUS:fmt==6?ID_FMT_JAGUAR:
-        fmt==7?ID_FMT_SDRSHARP:ID_FMT_SAME);
+        fmt==7?ID_FMT_SDRSHARP:fmt==8?ID_FMT_SDRCONSOLE:
+        fmt==9?ID_FMT_WINRAD:ID_FMT_SAME);
+    int sdrc_rf64=1; /* always RF64 (split option removed) */
+    SendMessageW(GetDlgItem(g_hwnd,ID_SDRCONSOLE_RF64),BM_SETCHECK,
+                 sdrc_rf64?BST_CHECKED:BST_UNCHECKED,0);
+    g_sdrconsole_rf64 = sdrc_rf64 ? TRUE : FALSE;
     int ddc=ini_ri(L"S",L"DDC",0);
     btn_set_check(g_hwnd,ID_DDC_CHECK,ddc);
     EnableWindow(GetDlgItem(g_hwnd,ID_DDC_CENTRE),ddc);
     EnableWindow(GetDlgItem(g_hwnd,ID_DDC_BW),    ddc);
     ini_rs(L"S",L"DDCcf",L"",b,16); SetWindowTextW(GetDlgItem(g_hwnd,ID_DDC_CENTRE),b);
     ini_rs(L"S",L"OutFolder",L"",g_out_folder,MAX_PATH);
+    SetWindowTextW(GetDlgItem(g_hwnd,ID_OUTFOLDER_EDIT),g_out_folder);
+    ini_rs(L"S",L"FileLabel",L"",g_file_label,128);
+    SetWindowTextW(GetDlgItem(g_hwnd,ID_LABEL_EDIT),g_file_label);
     /* DDCbw is restored by populate_bw_dropdown when file is loaded */
     update_format_controls();
 }
@@ -2961,9 +4009,11 @@ typedef struct {
     int  dual;
     int  sample_rate;
     int  bits_per_sample;
+    int  audio_format;    /* 1=PCM, 3=IEEE float */
     int  centre_hz;
     int  year,mon,day,hour,min,sec;
     int  utc_digit;
+    int  is_rf64;   /* 1 if input file is RF64 format */
 } FileInfo;
 
 static uint32_t rd32(const uint8_t *b){ return (uint32_t)b[0]|((uint32_t)b[1]<<8)|((uint32_t)b[2]<<16)|((uint32_t)b[3]<<24); }
@@ -2972,6 +4022,28 @@ static uint16_t rd16(const uint8_t *b){ return (uint16_t)b[0]|((uint16_t)b[1]<<8
 
 
 
+
+/* Wide-char versions of the label-prefix helpers used by probe_file().
+   An output file may be named "<label>_<normal name>", so each filename
+   pattern is retried after every '_' in the name. */
+static const wchar_t *wlabel_next_start(const wchar_t *s)
+{
+    const wchar_t *u=wcschr(s,L'_');
+    return u ? u+1 : NULL;
+}
+/* HDSDR name: "HDSDR_" at the start (original rule), or after a label
+   prefix provided a valid "HDSDR_YYYYMMDD_HHMMSS" follows. */
+static BOOL wname_is_hdsdr(const wchar_t *bn)
+{
+    if(wcsncmp(bn,L"HDSDR_",6)==0) return TRUE;
+    for(const wchar_t *s=wlabel_next_start(bn); s; s=wlabel_next_start(s)){
+        int a,b,c,d,e,f;
+        if(wcsncmp(s,L"HDSDR_",6)==0 &&
+           swscanf(s,L"HDSDR_%4d%2d%2d_%2d%2d%2d",&a,&b,&c,&d,&e,&f)==6)
+            return TRUE;
+    }
+    return FALSE;
+}
 
 static BOOL probe_file(const wchar_t *path,FileInfo *fi)
 {
@@ -3034,6 +4106,7 @@ static BOOL probe_file(const wchar_t *path,FileInfo *fi)
     int is_riff = (hdr[0]=='R'&&hdr[1]=='I'&&hdr[2]=='F'&&hdr[3]=='F'&&
                    hdr[8]=='W'&&hdr[9]=='A'&&hdr[10]=='V'&&hdr[11]=='E');
     if(is_riff||is_rf64){
+        if(is_rf64) fi->is_rf64=1;
 
         /* Walk chunks from offset 12 */
         uint32_t pos=12;
@@ -3051,7 +4124,10 @@ static BOOL probe_file(const wchar_t *path,FileInfo *fi)
                 continue;
             }
             if(memcmp(id,"fmt ",4)==0){
-                /* PCM fmt: channels at +2, sample_rate at +4, bits at +14 (all relative to chunk data start) */
+                /* PCM/float fmt: audio_format at +0, channels at +2, sample_rate at +4, bits at +14
+                   (offsets relative to chunk data start, i.e. pos+8) */
+                if(pos+8+2<=(uint32_t)got)
+                    fi->audio_format=(int)rd16(hdr+pos+8); /* pos+8+0 */
                 if(pos+8+10<=(uint32_t)got){
                     fi->sample_rate=(int)rd32(hdr+pos+12);  /* pos+8+4 */
                     uint16_t nch=rd16(hdr+pos+10);           /* pos+8+2 */
@@ -3066,22 +4142,73 @@ static BOOL probe_file(const wchar_t *path,FileInfo *fi)
                 continue;
             }
             if(memcmp(id,"auxi",4)==0 && have_fmt){
-                /* SDRuno auxi chunk: SYSTEMTIME start (16 bytes) at chunk data */
-                /* SYSTEMTIME: wYear(2) wMonth(2) wDayOfWeek(2) wDay(2)
-                               wHour(2) wMinute(2) wSecond(2) wMilliseconds(2) */
-                uint32_t ad=pos+8; /* auxi data start */
-                if(ad+40<=(uint32_t)got){
-                    fi->year =(int)rd16(hdr+ad+0);
-                    fi->mon  =(int)rd16(hdr+ad+2);
-                    /* ad+4 = wDayOfWeek, skip */
-                    fi->day  =(int)rd16(hdr+ad+6);
-                    fi->hour =(int)rd16(hdr+ad+8);
-                    fi->min  =(int)rd16(hdr+ad+10);
-                    fi->sec  =(int)rd16(hdr+ad+12);
-                    /* centre_freq at ad+32 (after start SYSTEMTIME(16) + stop SYSTEMTIME(16)) */
-                    fi->centre_hz=(int)(int32_t)rd32(hdr+ad+32);
+                /* SDR Console uses a large UTF-16 XML auxi (not the 164-byte
+                   binary SDRuno struct). Skip it and use filename instead. */
+                if(csz != sizeof(AuxiChunk)){
+                    /* XML auxi — skip, let filename detection handle it below */
+                    pos+=8+csz; if(csz&1)pos++;
+                    continue;
                 }
-                fi->fmt=2; /* SDRuno */
+                /* SDRuno/HDSDR binary auxi: SYSTEMTIME start (16 bytes) at chunk data.
+                   Distinguish HDSDR by checking AuxiWinrad.filename at offset +56. */
+                uint32_t ad=pos+8; /* auxi data start */
+                /* Check HDSDR: filename field is at byte 56 in AuxiWinrad */
+                BOOL is_hdsdr_auxi = (ad+62<=(uint32_t)got &&
+                    hdr[ad+56]=='H' && hdr[ad+57]=='D' && hdr[ad+58]=='S' &&
+                    hdr[ad+59]=='D' && hdr[ad+60]=='R' && hdr[ad+61]=='_');
+                /* Also check by path name as fallback for RF64 (filename field is zeroed) */
+                if(!is_hdsdr_auxi){
+                    const wchar_t *pbn=wcsrchr(path,L'\\'); if(!pbn)pbn=path; else pbn++;
+                    is_hdsdr_auxi=wname_is_hdsdr(pbn);
+                }
+                if(is_hdsdr_auxi){
+                    /* HDSDR auxi — read date/freq from AuxiWinrad layout */
+                    if(ad+40<=(uint32_t)got){
+                        fi->year =(int)rd16(hdr+ad+0);
+                        fi->mon  =(int)rd16(hdr+ad+2);
+                        fi->day  =(int)rd16(hdr+ad+6);
+                        fi->hour =(int)rd16(hdr+ad+8);
+                        fi->min  =(int)rd16(hdr+ad+10);
+                        fi->sec  =(int)rd16(hdr+ad+12);
+                        /* centre_freq is uint64 at offset 32 in AuxiWinrad */
+                        if(ad+40<=(uint32_t)got){
+                            uint64_t cf64=0;
+                            for(int _i=0;_i<8&&ad+32+_i<(uint32_t)got;_i++)
+                                cf64|=(uint64_t)hdr[ad+32+_i]<<(_i*8);
+                            fi->centre_hz=(int)cf64;
+                        }
+                    }
+                    fi->fmt=8; /* FMT_WINRAD */
+                } else {
+                    if(ad+40<=(uint32_t)got){
+                        fi->year =(int)rd16(hdr+ad+0);
+                        fi->mon  =(int)rd16(hdr+ad+2);
+                        /* ad+4 = wDayOfWeek, skip */
+                        fi->day  =(int)rd16(hdr+ad+6);
+                        fi->hour =(int)rd16(hdr+ad+8);
+                        fi->min  =(int)rd16(hdr+ad+10);
+                        fi->sec  =(int)rd16(hdr+ad+12);
+                        /* centre_freq at ad+32 (after start SYSTEMTIME(16) + stop SYSTEMTIME(16)) */
+                        fi->centre_hz=(int)(int32_t)rd32(hdr+ad+32);
+                    }
+                    fi->fmt=2; /* SDRuno */
+                    /* SDR# output also carries a binary auxi chunk  -  identify it
+                       by its HH-MM-SS_<freq>Hz filename (same rule as detect_input) */
+                    {
+                        const wchar_t *sbn=wcsrchr(path,L'\\'); if(!sbn)sbn=path; else sbn++;
+                        wchar_t sstem[MAX_PATH]; wcsncpy(sstem,sbn,MAX_PATH-1); sstem[MAX_PATH-1]=L'\0';
+                        wchar_t *sdot=wcsrchr(sstem,L'.'); if(sdot)*sdot=L'\0';
+                        int shh=0,smi=0,sss=0,scf=0;
+                        for(const wchar_t *ss2=sstem; ss2; ss2=wlabel_next_start(ss2))
+                        if(swscanf(ss2,L"%2d-%2d-%2d_%dHz",&shh,&smi,&sss,&scf)==4
+                           && shh>=0 && shh<=23 && smi>=0 && smi<=59
+                           && sss>=0 && sss<=59 && scf>0){
+                            fi->fmt=6; /* FMT_SDRSHARP */
+                            if(fi->centre_hz<=0) fi->centre_hz=scf;
+                            break;
+                        }
+                    }
+                }
                 /* If auxi gave zero date, fall back to filename */
                 if(fi->year==0){
                     const wchar_t *bn=wcsrchr(path,L'\\'); if(!bn)bn=path; else bn++;
@@ -3096,25 +4223,39 @@ static BOOL probe_file(const wchar_t *path,FileInfo *fi)
                 }
                 return TRUE;
             }
-            if(memcmp(id,"rcvr",4)==0 && have_fmt){
-                /* Perseus (flags=4) or Jaguar (flags=5) */
+            if(memcmp(id,"rcvr",4)==0){
+                /* Perseus (flags=4) or Jaguar (flags=5) or HDSDR Perseus mode.
+                   rcvr may appear before fmt in some files, so don't require have_fmt. */
                 uint32_t ad=pos+8;
+                /* Check HDSDR first by filename — wins over flags */
+                { const wchar_t *pbn=wcsrchr(path,L'\\');
+                  const wchar_t *pbn2=wcsrchr(path,L'/');
+                  if(!pbn || (pbn2&&pbn2>pbn)) pbn=pbn2;
+                  pbn = pbn ? pbn+1 : path;
+                  if(wname_is_hdsdr(pbn)) fi->fmt=8; /* FMT_WINRAD */ }
                 if(ad+12<=(uint32_t)got){
                     fi->centre_hz=(int)rd32(hdr+ad+0);
                     uint32_t flags=rd32(hdr+ad+4);
                     uint32_t ts  =rd32(hdr+ad+8);
-                    /* flags=5 -> Jaguar 1.6MHz; flags=4 -> check padding byte 16 */
-                    if(flags==5)
-                        fi->fmt=5;
-                    else if(flags==4 && hdr[ad+16]==0x00 && fi->sample_rate==2000000)
-                        fi->fmt=5;  /* Jaguar 2MHz — only at exactly 2,000,000 Hz */
-                    else
-                        fi->fmt=4;  /* Perseus */
+                    if(fi->fmt!=8){
+                        /* flags=5 -> Jaguar 1.6MHz.
+                           flags=4 -> Perseus normally. Jaguar 2MHz also uses flags=4 but
+                           we cannot reliably distinguish it from HDSDR Perseus in a shallow
+                           read, so we accept that Jaguar 2MHz shows as Perseus in the UI;
+                           detect_input() handles it correctly for the actual conversion. */
+                        if(flags==5)
+                            fi->fmt=5;  /* Jaguar 1.6MHz */
+                        else
+                            fi->fmt=4;  /* Perseus (or Jaguar 2MHz — UI only) */
+                    }
                     int64_t ep=(int64_t)ts;
                     unix_to_utc(ep,&fi->year,&fi->mon,&fi->day,
                                    &fi->hour,&fi->min,&fi->sec);
                 }
-                return TRUE;
+                /* Continue scanning for fmt chunk if not yet found */
+                if(have_fmt) return TRUE;
+                pos+=8+csz; if(csz&1)pos++;
+                continue;
             }
             if(memcmp(id,"data",4)==0) break;
             pos+=8+csz; if(csz&1)pos++;
@@ -3133,16 +4274,49 @@ static BOOL probe_file(const wchar_t *path,FileInfo *fi)
             fi->centre_hz=ff;
             return TRUE;
         }
-        /* SDRuno/SDRSharp with no auxi found (data chunk reached first) */
+        /* SDRuno/SDRSharp/SDRConsole with no binary auxi (data chunk reached first,
+           or XML auxi was skipped) */
         if(have_fmt && !is_sdrconnect){
             const wchar_t *bn=wcsrchr(path,L'\\'); if(!bn)bn=path; else bn++;
             wchar_t stem[MAX_PATH]; wcsncpy(stem,bn,MAX_PATH-1);
             wchar_t *dot=wcsrchr(stem,L'.'); if(dot)*dot=L'\0';
+            /* Try SDR Console filename: "DD-Mon-YYYY HHMMSS.mmm freq.000MHz[NNN]" */
+            {
+                int dd=0,yy=0,hh=0,mi=0,ss=0; wchar_t mon[8]={0}; double freq_mhz=0.0;
+                const wchar_t *cst=stem;   /* skip any "<label>_" prefix */
+                while(cst && swscanf(cst,L"%2d-%3ls-%4d %2d%2d%2d",&dd,mon,&yy,&hh,&mi,&ss)!=6)
+                    cst=wlabel_next_start(cst);
+                if(cst){
+                    /* scan for freq after date and time tokens */
+                    const wchar_t *p=cst;
+                    while(*p&&*p!=L' ')p++;
+                    if(*p)p++;
+                    while(*p&&*p!=L' ')p++;
+                    if(*p)p++;
+                    swscanf(p,L"%lf",&freq_mhz);
+                    static const wchar_t *months[]={L"Jan",L"Feb",L"Mar",L"Apr",
+                        L"May",L"Jun",L"Jul",L"Aug",L"Sep",L"Oct",L"Nov",L"Dec"};
+                    int mo=0;
+                    for(int i=0;i<12;i++){
+                        if(towlower(mon[0])==towlower(months[i][0])&&
+                           towlower(mon[1])==towlower(months[i][1])&&
+                           towlower(mon[2])==towlower(months[i][2])){mo=i+1;break;}
+                    }
+                    if(mo>0&&yy>=2000&&dd>=1&&dd<=31&&freq_mhz>0.0){
+                        fi->fmt=7; /* FMT_SDRCONSOLE */
+                        fi->year=yy; fi->mon=mo; fi->day=dd;
+                        fi->hour=hh; fi->min=mi; fi->sec=ss;
+                        fi->centre_hz=(int)(freq_mhz*1e6+0.5);
+                        return TRUE;
+                    }
+                }
+            }
             int cf_hz=0;
             /* Try SDRSharp filename: HH-MM-SS_<freq>Hz */
             {
                 int hh=0,mi=0,ss=0;
-                if(swscanf(stem,L"%2d-%2d-%2d_%dHz",&hh,&mi,&ss,&cf_hz)==4
+                for(const wchar_t *hst=stem; hst; hst=wlabel_next_start(hst))
+                if(swscanf(hst,L"%2d-%2d-%2d_%dHz",&hh,&mi,&ss,&cf_hz)==4
                    && hh>=0 && hh<=23 && mi>=0 && mi<=59
                    && ss>=0 && ss<=59 && cf_hz>0){
                     fi->fmt=6; /* FMT_SDRSHARP */
@@ -3159,6 +4333,27 @@ static BOOL probe_file(const wchar_t *path,FileInfo *fi)
                 }
             }
             int cf_khz=0;
+            /* Check for HDSDR/Winrad filename before falling back to SDRuno */
+            if(wname_is_hdsdr(stem)){
+                const wchar_t *hs=stem;   /* skip any "<label>_" prefix */
+                if(wcsncmp(hs,L"HDSDR_",6)!=0){
+                    for(hs=wlabel_next_start(stem); hs; hs=wlabel_next_start(hs)){
+                        int a,b,c,d,e,f;
+                        if(wcsncmp(hs,L"HDSDR_",6)==0 &&
+                           swscanf(hs,L"HDSDR_%4d%2d%2d_%2d%2d%2d",&a,&b,&c,&d,&e,&f)==6) break;
+                    }
+                    if(!hs) hs=stem; /* not reached: wname_is_hdsdr() found one */
+                }
+                fi->fmt=8; /* FMT_WINRAD */
+                swscanf(hs,L"HDSDR_%4d%2d%2d_%2d%2d%2d",
+                    &fi->year,&fi->mon,&fi->day,&fi->hour,&fi->min,&fi->sec);
+                const wchar_t *p=hs+6+8+1+6; /* skip HDSDR_YYYYMMDD_HHMMSS */
+                if(*p==L'Z'||*p==L'z') p++;
+                if(*p==L'_') p++;
+                if(swscanf(p,L"%dkHz",&cf_khz)==1 && cf_khz>0)
+                    fi->centre_hz=cf_khz*1000;
+                return TRUE;
+            }
             /* Fall back to SDRuno */
             fi->fmt=2;
             if(swscanf(stem,L"SDRuno_%4d%2d%2d_%2d%2d%2dZ_%dkHz",
@@ -3195,13 +4390,15 @@ static BOOL predict_outfile(const wchar_t *inpath,wchar_t *outfile,int n)
     FileInfo fi;
     if(!probe_file(inpath,&fi)) return FALSE;
     int out_fmt;
-    if     (IsFmtChecked(g_hwnd,ID_FMT_LINRAD))     out_fmt=0;
-    else if(IsFmtChecked(g_hwnd,ID_FMT_WAVVIEWDX))  out_fmt=1;
-    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRUNO))     out_fmt=2;
-    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRCONNECT)) out_fmt=3;
-    else if(IsFmtChecked(g_hwnd,ID_FMT_PERSEUS))    out_fmt=4;
-    else if(IsFmtChecked(g_hwnd,ID_FMT_JAGUAR))     out_fmt=5;
-    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRSHARP))   out_fmt=6;
+    if     (IsFmtChecked(g_hwnd,ID_FMT_LINRAD))      out_fmt=0;
+    else if(IsFmtChecked(g_hwnd,ID_FMT_WAVVIEWDX))   out_fmt=1;
+    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRUNO))      out_fmt=2;
+    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRCONNECT))  out_fmt=3;
+    else if(IsFmtChecked(g_hwnd,ID_FMT_PERSEUS))     out_fmt=4;
+    else if(IsFmtChecked(g_hwnd,ID_FMT_JAGUAR))      out_fmt=5;
+    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRSHARP))    out_fmt=6;
+    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRCONSOLE))  out_fmt=7;
+    else if(IsFmtChecked(g_hwnd,ID_FMT_WINRAD))      out_fmt=8;
     else out_fmt=fi.fmt;
     if(out_fmt<0) out_fmt=0;
     int dual_out=fi.dual;
@@ -3245,14 +4442,51 @@ static BOOL predict_outfile(const wchar_t *inpath,wchar_t *outfile,int n)
                 sy,smo,sd,sh,smi,ss,cf/1000); break;
     case 3: _snwprintf(name,MAX_PATH,L"SDRconnect_IQ_%04d%02d%02d_%02d%02d%02d_%dHZ.wav",
                 sy,smo,sd,sh,smi,ss,cf); break;
-    case 4: _snwprintf(name,MAX_PATH,L"Perseus_%04d%02d%02d_%02d%02d%02dZ_%dkHz.wav",
-                sy,smo,sd,sh,smi,ss,cf/1000); break;
-    case 5: _snwprintf(name,MAX_PATH,L"Jaguar_%04d%02d%02d_%02d%02d%02dZ_%dkHz.wav",
-                sy,smo,sd,sh,smi,ss,cf/1000); break;
+    case 4: /* Perseus */
+    case 5: /* Jaguar */
+        /* Always a fresh name (same as the engine's build_rcvr_filename) — never
+           the input's name, which may carry an old label */
+        _snwprintf(name,MAX_PATH,L"%04d%02d%02d_%02d%02d%02dZ_%dkHz.wav",
+            sy,smo,sd,sh,smi,ss,cf/1000);
+        break;
     case 6: _snwprintf(name,MAX_PATH,L"%02d-%02d-%02d_%dHz.wav",
                 sh,smi,ss,cf); break;
+    case 7: { /* SDR Console */
+        static const wchar_t *mons[]={L"Jan",L"Feb",L"Mar",L"Apr",L"May",L"Jun",
+                                      L"Jul",L"Aug",L"Sep",L"Oct",L"Nov",L"Dec"};
+        const wchar_t *mon=(smo>=1&&smo<=12)?mons[smo-1]:L"Jan";
+        BOOL rf64=g_sdrconsole_rf64;
+        if(rf64)
+            _snwprintf(name,MAX_PATH,L"%02d-%ls-%04d %02d%02d%02d.000 %.3fMHz.wav",
+                sd,mon,sy,sh,smi,ss,cf/1e6);
+        else
+            _snwprintf(name,MAX_PATH,L"%02d-%ls-%04d %02d%02d%02d.000 %.3fMHz 000.wav",
+                sd,mon,sy,sh,smi,ss,cf/1e6);
+        break; }
+    case 8: /* HDSDR/Winrad — always a fresh name, never the input's name
+               (which may carry an old label or the wrong time/frequency) */
+        _snwprintf(name,MAX_PATH,L"HDSDR_%04d%02d%02d_%02d%02d%02dZ_%dkHz_RF.wav",
+            sy,smo,sd,sh,smi,ss,cf/1000);
+        break;
     default: return FALSE;
     }
+
+    /* Apply label prefix: replace spaces with underscores, append underscore separator */
+    wchar_t labelled[MAX_PATH];
+    if(g_file_label[0]){
+        wchar_t lbl[128];
+        wcsncpy(lbl,g_file_label,127); lbl[127]=L'\0';
+        for(wchar_t *p=lbl;*p;p++)
+            if(*p==L' '||*p==L'\\'||*p==L'/'||*p==L':'||*p==L'*'||*p==L'?'||
+               *p==L'"'||*p==L'<'||*p==L'>'||*p==L'|') *p=L'_';
+        /* Label at the END of the name (before the extension) — matches the engine */
+        const wchar_t *ext=wcsrchr(name,L'.');
+        if(ext) _snwprintf(labelled,MAX_PATH,L"%.*ls_%ls%ls",(int)(ext-name),name,lbl,ext);
+        else    _snwprintf(labelled,MAX_PATH,L"%ls_%ls",name,lbl);
+    } else {
+        wcsncpy(labelled,name,MAX_PATH-1); labelled[MAX_PATH-1]=L'\0';
+    }
+
     wchar_t dir[MAX_PATH];
     if(g_out_folder[0]){
         /* Use custom output folder */
@@ -3265,7 +4499,7 @@ static BOOL predict_outfile(const wchar_t *inpath,wchar_t *outfile,int n)
         wcsncpy(dir,inpath,MAX_PATH-1);
         wchar_t *sl=wcsrchr(dir,L'\\'); if(sl){ sl[1]=L'\0'; } else { dir[0]=L'\0'; }
     }
-    _snwprintf(outfile,n,L"%s%s",dir,name);
+    _snwprintf(outfile,n,L"%s%s",dir,labelled);
     return TRUE;
 }
 
@@ -3296,13 +4530,25 @@ static BOOL build_cmdline(wchar_t *cmd,int n)
     }
     if     (IsBtnChecked(g_hwnd,ID_CHAN_CH1)) wcsncat(cmd,L" --ch1",n-wcslen(cmd)-1);
     else if(IsBtnChecked(g_hwnd,ID_CHAN_CH2)) wcsncat(cmd,L" --ch2",n-wcslen(cmd)-1);
-    if     (IsFmtChecked(g_hwnd,ID_FMT_LINRAD))     wcsncat(cmd,L" linrad",    n-wcslen(cmd)-1);
-    else if(IsFmtChecked(g_hwnd,ID_FMT_WAVVIEWDX))  wcsncat(cmd,L" wavviewdx", n-wcslen(cmd)-1);
-    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRUNO))     wcsncat(cmd,L" sdruno",    n-wcslen(cmd)-1);
-    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRCONNECT)) wcsncat(cmd,L" sdrconnect",n-wcslen(cmd)-1);
-    else if(IsFmtChecked(g_hwnd,ID_FMT_PERSEUS))    wcsncat(cmd,L" perseus",   n-wcslen(cmd)-1);
-    else if(IsFmtChecked(g_hwnd,ID_FMT_JAGUAR))     wcsncat(cmd,L" jaguar",    n-wcslen(cmd)-1);
-    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRSHARP))   wcsncat(cmd,L" sdrsharp",  n-wcslen(cmd)-1);
+    if     (IsFmtChecked(g_hwnd,ID_FMT_LINRAD))      wcsncat(cmd,L" linrad",       n-wcslen(cmd)-1);
+    else if(IsFmtChecked(g_hwnd,ID_FMT_WAVVIEWDX))   wcsncat(cmd,L" wavviewdx",    n-wcslen(cmd)-1);
+    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRUNO))      wcsncat(cmd,L" sdruno",       n-wcslen(cmd)-1);
+    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRCONNECT))  wcsncat(cmd,L" sdrconnect",   n-wcslen(cmd)-1);
+    else if(IsFmtChecked(g_hwnd,ID_FMT_PERSEUS))     wcsncat(cmd,L" perseus",      n-wcslen(cmd)-1);
+    else if(IsFmtChecked(g_hwnd,ID_FMT_JAGUAR))      wcsncat(cmd,L" jaguar",       n-wcslen(cmd)-1);
+    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRSHARP)) wcsncat(cmd,L" sdrsharprf64",n-wcslen(cmd)-1);
+    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRCONSOLE)){
+        if(g_sdrconsole_rf64)
+            wcsncat(cmd,L" sdrconsolerf64",n-wcslen(cmd)-1);
+        else
+            wcsncat(cmd,L" sdrconsole",    n-wcslen(cmd)-1);
+    }
+    else if(IsFmtChecked(g_hwnd,ID_FMT_WINRAD)){
+        int wm=(int)SendMessageW(GetDlgItem(g_hwnd,ID_WINRAD_MODE),CB_GETCURSEL,0,0);
+        if(wm==0)      wcsncat(cmd,L" winrad2gb",  n-wcslen(cmd)-1);
+        else if(wm==1) wcsncat(cmd,L" winrad4gb",  n-wcslen(cmd)-1);
+        else           wcsncat(cmd,L" winradrf64",  n-wcslen(cmd)-1);
+    }
     if(IsBtnChecked(g_hwnd,ID_DDC_CHECK)){
         /* cf in GUI is kHz; --ddc now takes Hz Hz */
         wchar_t cf_khz[16]={0}; wchar_t cf[32]={0},bw[32]={0};
@@ -3344,6 +4590,15 @@ static BOOL build_cmdline(wchar_t *cmd,int n)
         wcsncat(cmd,g_out_folder,n-wcslen(cmd)-1);
         wcsncat(cmd,L"\"",n-wcslen(cmd)-1);
     }
+    /* Append --label if set — read directly from the edit control, not the cached global */
+    { wchar_t lbl[128]={0};
+      GetWindowTextW(GetDlgItem(g_hwnd,ID_LABEL_EDIT),lbl,128);
+      if(lbl[0]){
+          wcsncat(cmd,L" --label \"",n-wcslen(cmd)-1);
+          wcsncat(cmd,lbl,n-wcslen(cmd)-1);
+          wcsncat(cmd,L"\"",n-wcslen(cmd)-1);
+      }
+    }
     /* Append --seq paths for each sequence file */
     for(int si=0;si<g_seq_count;si++){
         wcsncat(cmd,L" --seq \"",n-wcslen(cmd)-1);
@@ -3379,7 +4634,17 @@ static void build_op_desc(wchar_t *desc,int n)
     else if(IsFmtChecked(g_hwnd,ID_FMT_SDRCONNECT)) fmt=L" \u2192 sdrconnect";
     else if(IsFmtChecked(g_hwnd,ID_FMT_PERSEUS))    fmt=L" \u2192 perseus";
     else if(IsFmtChecked(g_hwnd,ID_FMT_JAGUAR))     fmt=L" \u2192 jaguar";
-    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRSHARP))   fmt=L" \u2192 sdr#";
+    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRSHARP))    fmt=L" \u2192 sdr#";
+    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRCONSOLE)){
+        int wm2=(int)SendMessageW(GetDlgItem(g_hwnd,ID_SDRCONSOLE_RF64),BM_GETCHECK,0,0);
+        fmt = (wm2==BST_CHECKED) ? L" \u2192 sdrconsole rf64" : L" \u2192 sdrconsole";
+    }
+    else if(IsFmtChecked(g_hwnd,ID_FMT_WINRAD)){
+        int wm=(int)SendMessageW(GetDlgItem(g_hwnd,ID_WINRAD_MODE),CB_GETCURSEL,0,0);
+        if(wm==0)      fmt=L" \u2192 hdsdr 2gb";
+        else if(wm==1) fmt=L" \u2192 hdsdr 4gb";
+        else           fmt=L" \u2192 hdsdr rf64";
+    }
     wcsncat(parts,fmt,128-wcslen(parts)-1);
     /* DDC */
     if(IsBtnChecked(g_hwnd,ID_DDC_CHECK)){
@@ -3402,6 +4667,8 @@ static void update_channel_controls(void)
 {
     wchar_t input[MAX_PATH];
     GetWindowTextW(GetDlgItem(g_hwnd,ID_INPUT_EDIT),input,MAX_PATH);
+    /* Clear failure state whenever a (possibly new) input file is considered */
+    if(g_run_failed){ g_run_failed=FALSE; InvalidateRect(GetDlgItem(g_hwnd,ID_RUN),NULL,FALSE); }
     FileInfo fi; fi.dual=1; /* default: assume dual if unknown */
     if(input[0]) probe_file(input,&fi);
     g_sample_rate = fi.sample_rate;
@@ -3413,10 +4680,11 @@ static void update_channel_controls(void)
         if(_wstat64(input,&st)==0 && st.st_size > 0){
             int ch = fi.dual ? 4 : 2;
             int bps = (fi.bits_per_sample > 0) ? (fi.bits_per_sample/8) : 2;
-            /* Header sizes per format: 0=Linrad,1=WavViewDX,2=SDRuno,3=SDRConnect,4=Perseus,5=Jaguar,6=SDRSharp */
+            /* Header sizes per format: 0=Linrad,1=WavViewDX,2=SDRuno,3=SDRConnect,4=Perseus,5=Jaguar,6=SDRSharp,7=SDRConsole */
             /* SDRSharp RF64: RF64(12)+ds64(8+28)+fmt(8+16)+data(8) = 80 bytes */
-            static const int hdr_sz[]={41,0,216,80,86,86,80};
-            int hs=(fi.fmt>=0&&fi.fmt<=6)?hdr_sz[fi.fmt]:86;
+            /* SDRConsole RF64: RF64(12)+ds64(8+28)+fmt(8+16)+auxi(8+164)+data(8) = 252 bytes; standard: 44+8+164=216 */
+            static const int hdr_sz[]={41,0,216,80,86,86,80,216};
+            int hs=(fi.fmt>=0&&fi.fmt<=7)?hdr_sz[fi.fmt]:86;
             int64_t data_bytes = st.st_size - hs;
             if(data_bytes > 0)
                 dur_sec = (int)(data_bytes / ((int64_t)fi.sample_rate * ch * bps));
@@ -3427,8 +4695,8 @@ static void update_channel_controls(void)
             if(_wstat64(g_seq_paths[si],&st2)==0 && st2.st_size > 0){
                 int ch2 = fi.dual ? 4 : 2;
                 int bps2 = (fi.bits_per_sample > 0) ? (fi.bits_per_sample/8) : 2;
-                static const int hdr_sz2[]={41,0,216,80,86,86,44};
-                int hs2=(fi.fmt>=0&&fi.fmt<=6)?hdr_sz2[fi.fmt]:86;
+                static const int hdr_sz2[]={41,0,216,80,86,86,44,216};
+                int hs2=(fi.fmt>=0&&fi.fmt<=7)?hdr_sz2[fi.fmt]:86;
                 int64_t data_bytes2 = st2.st_size - hs2;
                 if(data_bytes2 > 0)
                     dur_sec += (int)(data_bytes2 / ((int64_t)fi.sample_rate * ch2 * bps2));
@@ -3459,7 +4727,14 @@ static void update_channel_controls(void)
     /* Sample rate display */
     if(input[0] && fi.sample_rate > 0){
         int bps_disp = fi.bits_per_sample > 0 ? fi.bits_per_sample : 16;
-        _snwprintf(g_sr_info,64,L"Sample rate: %d sps  %d-bit",fi.sample_rate,bps_disp);
+        const wchar_t *fmt_tag = (fi.audio_format==3) ? L"-bit float" : L"-bit";
+        static const wchar_t *fmt_labels[]={
+            L"Linrad",L"WavViewDX",L"SDRuno",L"SDR Connect",
+            L"Perseus",L"Jaguar",L"SDR#",L"SDR Console",L"HDSDR / Winrad"};
+        const wchar_t *fmt_label = (fi.fmt>=0 && fi.fmt<=(int)(sizeof(fmt_labels)/sizeof(*fmt_labels)-1))
+                                   ? fmt_labels[fi.fmt] : L"Unknown";
+        _snwprintf(g_sr_info,128,L"%ls  —  %d sps  %d%ls%ls",
+                   fmt_label,fi.sample_rate,bps_disp,fmt_tag,fi.is_rf64?L"  [RF64]":L"");
         if(fi.sample_rate==1999000)
             wcscat(g_sr_info,L"  ⚠ Non-standard rate");
     } else {
@@ -3468,9 +4743,11 @@ static void update_channel_controls(void)
     SetWindowTextW(GetDlgItem(g_hwnd,ID_SR_INFO),g_sr_info);
 
     BOOL dual = fi.dual;
+    /* SDR Console output is single-tuner only — always disable Dual */
+    if(IsFmtChecked(g_hwnd,ID_FMT_SDRCONSOLE)) dual = FALSE;
     EnableWindow(GetDlgItem(g_hwnd,ID_CHAN_DUAL), dual);
     EnableWindow(GetDlgItem(g_hwnd,ID_CHAN_CH2),  dual);
-    /* If single-channel, force Tuner A and uncheck Dual/Tuner B */
+    /* If single-channel (or SDR Console output), force Tuner A */
     if(!dual){
         radio_check(g_hwnd,ID_CHAN_DUAL,ID_CHAN_CH2,ID_CHAN_CH1);
     }
@@ -3493,7 +4770,8 @@ static void update_run_batch_button(void)
         if(wcscmp(g_jobs[i].status,L"Pending")==0)
             { has_pending=TRUE; break; }
     }
-    EnableWindow(GetDlgItem(g_hwnd,ID_RUN), !has_pending && !g_running);
+    /* While running (single job or batch) this button is Pause/Resume, so keep it enabled */
+    EnableWindow(GetDlgItem(g_hwnd,ID_RUN), g_running || !has_pending);
     InvalidateRect(GetDlgItem(g_hwnd,ID_RUN),NULL,FALSE);
 }
 
@@ -3548,6 +4826,15 @@ static void update_ddc_decim_label(void)
     }
 }
 
+/* Enable/disable a control without the system flash — suppress erase on repaint */
+static void EnableNoFlash(int id, BOOL enable)
+{
+    HWND hw=GetDlgItem(g_hwnd,id);
+    if(!hw) return;
+    EnableWindow(hw,enable);
+    RedrawWindow(hw,NULL,NULL,RDW_INVALIDATE|RDW_NOERASE|RDW_UPDATENOW);
+}
+
 static void update_format_controls(void)
 {
     /* Grey out format buttons that would produce a same-format no-op.
@@ -3557,14 +4844,31 @@ static void update_format_controls(void)
     GetWindowTextW(GetDlgItem(g_hwnd,ID_INPUT_EDIT),input,MAX_PATH);
 
     /* Default: all enabled */
-    EnableWindow(GetDlgItem(g_hwnd,ID_FMT_SAME),      TRUE);
-    EnableWindow(GetDlgItem(g_hwnd,ID_FMT_LINRAD),     TRUE);
-    EnableWindow(GetDlgItem(g_hwnd,ID_FMT_WAVVIEWDX),  TRUE);
-    EnableWindow(GetDlgItem(g_hwnd,ID_FMT_SDRUNO),     TRUE);
-    EnableWindow(GetDlgItem(g_hwnd,ID_FMT_SDRCONNECT), TRUE);
-    EnableWindow(GetDlgItem(g_hwnd,ID_FMT_SDRSHARP),   TRUE);
-    EnableWindow(GetDlgItem(g_hwnd,ID_FMT_PERSEUS),    TRUE);
-    EnableWindow(GetDlgItem(g_hwnd,ID_FMT_JAGUAR),     TRUE);
+    EnableNoFlash(ID_FMT_SAME,TRUE);
+    EnableNoFlash(ID_FMT_LINRAD,TRUE);
+    EnableNoFlash(ID_FMT_WAVVIEWDX,TRUE);
+    EnableNoFlash(ID_FMT_SDRUNO,TRUE);
+    EnableNoFlash(ID_FMT_SDRCONNECT,TRUE);
+    EnableNoFlash(ID_FMT_SDRSHARP,TRUE);
+    EnableNoFlash(ID_FMT_SDRCONSOLE,TRUE);
+    EnableNoFlash(ID_FMT_PERSEUS,TRUE);
+    EnableNoFlash(ID_FMT_JAGUAR,TRUE);
+    EnableNoFlash(ID_FMT_WINRAD,TRUE);
+    /* Show sub-options for the active output format; hide all others */
+    { BOOL is_per = IsFmtChecked(g_hwnd,ID_FMT_PERSEUS);
+      BOOL is_sdrc= IsFmtChecked(g_hwnd,ID_FMT_SDRCONSOLE);
+      BOOL is_hdsdr=IsFmtChecked(g_hwnd,ID_FMT_WINRAD);
+      /* Perseus bit-depth (also shown when "Same as input" with Perseus input —
+         handled later by update_24bit_control once fi is known) */
+      if(!is_per){
+          ShowWindow(GetDlgItem(g_hwnd,ID_BIT_LABEL), SW_HIDE);
+          ShowWindow(GetDlgItem(g_hwnd,ID_OUT_16BIT),  SW_HIDE);
+          ShowWindow(GetDlgItem(g_hwnd,ID_OUT_24BIT),  SW_HIDE);
+      }
+      /* HDSDR / SDR Console split options removed — always RF64, controls stay hidden */
+      (void)is_sdrc; (void)is_hdsdr;
+      ShowWindow(GetDlgItem(g_hwnd,ID_SDRCONSOLE_RF64), SW_HIDE);
+      ShowWindow(GetDlgItem(g_hwnd,ID_WINRAD_MODE),     SW_HIDE); }
 
     if(!input[0]) return;
 
@@ -3572,27 +4876,6 @@ static void update_format_controls(void)
     probe_file(input,&fi);
     if(fi.fmt<0) return;
 
-
-    if(fi.fmt!=4 && fi.fmt!=5){
-        /* Non-Perseus/Jaguar input: Perseus output requires resampling to a
-         * Perseus-native rate — only allow if input rate matches a Perseus rate */
-        static const int perseus_rates[]={125000,250000,500000,1000000,2000000,1999000,0};
-        BOOL ok_per=FALSE;
-        for(int i=0;perseus_rates[i];i++) if(fi.sample_rate==perseus_rates[i]){ok_per=TRUE;break;}
-        if(!ok_per){
-            if(IsFmtChecked(g_hwnd,ID_FMT_PERSEUS))
-                fmt_check(g_hwnd,ID_FMT_SAME);
-            EnableWindow(GetDlgItem(g_hwnd,ID_FMT_PERSEUS), FALSE);
-        }
-        /* Jaguar output: available at any sample rate (resampler converts to 1,600,000 Hz)
-         * except when DDC is active at a non-Jaguar rate */
-        BOOL ok_jag = !IsBtnChecked(g_hwnd,ID_DDC_CHECK); /* Jaguar available for passthrough at any rate */
-        if(!ok_jag){
-            if(IsFmtChecked(g_hwnd,ID_FMT_JAGUAR))
-                fmt_check(g_hwnd,ID_FMT_SAME);
-            EnableWindow(GetDlgItem(g_hwnd,ID_FMT_JAGUAR), FALSE);
-        }
-    }
 
     BOOL trimming   = IsBtnChecked(g_hwnd,ID_MODE_TRIM);
     BOOL ddc        = IsBtnChecked(g_hwnd,ID_DDC_CHECK);
@@ -3604,45 +4887,15 @@ static void update_format_controls(void)
                        IsBtnChecked(g_hwnd,ID_CHAN_CH2));
     BOOL dual_out   = fi.dual && !ch_extract;
 
-    /* Perseus/Jaguar cross-format: only allow at 2,000,000 Hz (both 16-bit). */
-    if(fi.fmt==4){  /* Perseus input */
-        BOOL allow_jag = (fi.sample_rate == 2000000);
-        if(!allow_jag){
-            if(IsFmtChecked(g_hwnd,ID_FMT_JAGUAR))
-                fmt_check(g_hwnd,ID_FMT_PERSEUS);
-        }
-        EnableWindow(GetDlgItem(g_hwnd,ID_FMT_JAGUAR), allow_jag);
-    } else if(fi.fmt==5){  /* Jaguar input */
-        BOOL allow_per = (fi.sample_rate == 2000000);
-        if(!allow_per){
-            if(IsFmtChecked(g_hwnd,ID_FMT_PERSEUS))
-                fmt_check(g_hwnd,ID_FMT_JAGUAR);
-        }
-        EnableWindow(GetDlgItem(g_hwnd,ID_FMT_PERSEUS), allow_per);
-    }
-
     /* Compute DDC output rate from selected BW dropdown */
     int ddc_out_rate = 0;
     if(ddc){
         HWND hcb2 = GetDlgItem(g_hwnd, ID_DDC_BW);
         int sel2 = (int)SendMessageW(hcb2, CB_GETCURSEL, 0, 0);
         if(sel2 >= 0){
-            int D2 = (int)SendMessageW(hcb2, CB_GETITEMDATA, (WPARAM)sel2, 0);
-            if(D2 > 0) ddc_out_rate = fi.sample_rate / D2;
+            int fs2 = (int)SendMessageW(hcb2, CB_GETITEMDATA, (WPARAM)sel2, 0);
+            if(fs2 > 0) ddc_out_rate = fs2;
         }
-    }
-    /* Disable Perseus/Jaguar output for non-native DDC output rates */
-    { static const int nat[]={125000,250000,500000,1000000,2000000,0};
-      BOOL native_ddc = !ddc;
-      for(int ni=0; nat[ni] && !native_ddc; ni++)
-          if(ddc_out_rate==nat[ni]) native_ddc=TRUE;
-      if(!native_ddc){
-          if(IsFmtChecked(g_hwnd,ID_FMT_PERSEUS)||
-             IsFmtChecked(g_hwnd,ID_FMT_JAGUAR))
-              fmt_check(g_hwnd,ID_FMT_SAME);
-          EnableWindow(GetDlgItem(g_hwnd,ID_FMT_PERSEUS), FALSE);
-          EnableWindow(GetDlgItem(g_hwnd,ID_FMT_JAGUAR),  FALSE);
-      }
     }
     /* DDC availability: rates with only 2/5 prime factors give clean output.
      * 1,999,000 Hz has prime factor 1999 â allow DDC but warn of ~0.05% error. */
@@ -3654,6 +4907,9 @@ static void update_format_controls(void)
     else if(IsFmtChecked(g_hwnd,ID_FMT_WAVVIEWDX)) eff_fmt_bw=1;
     else if(IsFmtChecked(g_hwnd,ID_FMT_SDRUNO))  eff_fmt_bw=2;
     else if(IsFmtChecked(g_hwnd,ID_FMT_SDRCONNECT)) eff_fmt_bw=3;
+    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRSHARP))   eff_fmt_bw=6;
+    else if(IsFmtChecked(g_hwnd,ID_FMT_SDRCONSOLE)) eff_fmt_bw=7;
+    else if(IsFmtChecked(g_hwnd,ID_FMT_WINRAD))     eff_fmt_bw=8;
     static int last_bw_sr=0, last_bw_fmt=-1;
     int n_ddc_opts;
     if(fi.sample_rate!=last_bw_sr || eff_fmt_bw!=last_bw_fmt){
@@ -3701,15 +4957,19 @@ static void update_format_controls(void)
         BOOL wav_sel = IsFmtChecked(g_hwnd,ID_FMT_SDRUNO) ||
                        IsFmtChecked(g_hwnd,ID_FMT_SDRCONNECT) ||
                        IsFmtChecked(g_hwnd,ID_FMT_SDRSHARP) ||
+                       IsFmtChecked(g_hwnd,ID_FMT_SDRCONSOLE) ||
                        IsFmtChecked(g_hwnd,ID_FMT_PERSEUS) ||
-                       IsFmtChecked(g_hwnd,ID_FMT_JAGUAR);
+                       IsFmtChecked(g_hwnd,ID_FMT_JAGUAR) ||
+                       IsFmtChecked(g_hwnd,ID_FMT_WINRAD);
         if(wav_sel)
             fmt_check(g_hwnd,fi.fmt==0?ID_FMT_LINRAD:ID_FMT_WAVVIEWDX);
-        EnableWindow(GetDlgItem(g_hwnd,ID_FMT_SDRUNO),     FALSE);
-        EnableWindow(GetDlgItem(g_hwnd,ID_FMT_SDRCONNECT), FALSE);
-        EnableWindow(GetDlgItem(g_hwnd,ID_FMT_SDRSHARP),   FALSE);
-        EnableWindow(GetDlgItem(g_hwnd,ID_FMT_PERSEUS),    FALSE);
-        EnableWindow(GetDlgItem(g_hwnd,ID_FMT_JAGUAR),     FALSE);
+        EnableNoFlash(ID_FMT_SDRUNO,FALSE);
+        EnableNoFlash(ID_FMT_SDRCONNECT,FALSE);
+        EnableNoFlash(ID_FMT_SDRSHARP,FALSE);
+        EnableNoFlash(ID_FMT_SDRCONSOLE,FALSE);
+        EnableNoFlash(ID_FMT_PERSEUS,FALSE);
+        EnableNoFlash(ID_FMT_JAGUAR,FALSE);
+        EnableNoFlash(ID_FMT_WINRAD,FALSE);
         /* "Same as input" for dual linrad/wavviewdx is only a no-op if no trim/ddc */
         if(!trimming && !ddc){
             int noop_id = (fi.fmt==0)?ID_FMT_LINRAD:
@@ -3721,16 +4981,11 @@ static void update_format_controls(void)
                     fmt_check(g_hwnd,other);
                 }
                 EnableWindow(GetDlgItem(g_hwnd,noop_id),    FALSE);
-                EnableWindow(GetDlgItem(g_hwnd,ID_FMT_SAME),FALSE);
+                EnableNoFlash(ID_FMT_SAME,FALSE);
             }
         }
         return;
     }
-
-    /* Grey "Same as input" only when it would produce an identical output
-     * to the input file — i.e. full file, no trim, no DDC, no seq files,
-     * and the resolved format is disabled (e.g. SDRuno greyed for non-2MHz) */
-
 
     /* Update bit-depth radio visibility — only for Perseus output */
     {
@@ -3744,7 +4999,7 @@ static void update_format_controls(void)
             int sel_bd = (int)SendMessageW(hcb_bd, CB_GETCURSEL, 0, 0);
             if(sel_bd >= 0){
                 int D_bd = (int)SendMessageW(hcb_bd, CB_GETITEMDATA, (WPARAM)sel_bd, 0);
-                if(D_bd > 0) bdc_out_sr = fi.sample_rate / D_bd;
+                if(D_bd > 0) bdc_out_sr = D_bd;  /* item data stores fs_out directly */
             }
         }
         update_24bit_control(bdc_out_sr, fi.bits_per_sample, per_out, per_out);
@@ -3753,15 +5008,58 @@ static void update_format_controls(void)
     /* Single output: disable same-format if it would be a no-op */
     if(trimming || ddc) return;
 
+    /* Grey out the output format button that matches the input format —
+       selecting it on a full file with no trim/DDC would be a no-op.
+       Also grey "Same as Input" for the same reason — it resolves to
+       the same format and the engine exits cleanly without doing anything. */
+    /* With a sequence loaded, same-format is still a no-op for formats that have
+       no container option (e.g. SDRuno -> SDRuno just re-creates the same files).
+       Only SDR Console (RF64 option) and HDSDR (split/RF64 mode) can genuinely
+       join a sequence into a different file layout, so only they are exempt. */
+    if(g_seq_count == 0 || (fi.fmt != 7 && fi.fmt != 8)){
+        int noop_id = -1;
+        switch(fi.fmt){
+            case 0: noop_id=ID_FMT_LINRAD;    break;
+            case 1: noop_id=ID_FMT_WAVVIEWDX; break;
+            case 2: noop_id=ID_FMT_SDRUNO;    break;
+            case 3: noop_id=ID_FMT_SDRCONNECT;break;
+            case 4: noop_id=ID_FMT_PERSEUS;   break;
+            case 5: noop_id=ID_FMT_JAGUAR;    break;
+            case 6: noop_id=ID_FMT_SDRSHARP;  break;
+            case 7: noop_id=ID_FMT_SDRCONSOLE;break;
+            case 8: noop_id=ID_FMT_WINRAD;    break;
+        }
+        if(noop_id >= 0){
+            /* Both the explicit format button and "Same as Input" are no-ops
+               here — grey both and fall back to the first enabled format. */
+            if(IsFmtChecked(g_hwnd,noop_id) || IsFmtChecked(g_hwnd,ID_FMT_SAME)){
+                /* Find first non-noop format to select */
+                int fallback_ids[] = {ID_FMT_LINRAD,ID_FMT_WAVVIEWDX,
+                                      ID_FMT_SDRUNO,ID_FMT_SDRCONNECT,
+                                      ID_FMT_SDRSHARP,ID_FMT_SDRCONSOLE,
+                                      ID_FMT_PERSEUS,ID_FMT_JAGUAR,ID_FMT_WINRAD};
+                for(int k=0;k<9;k++){
+                    if(fallback_ids[k]!=noop_id &&
+                       IsWindowEnabled(GetDlgItem(g_hwnd,fallback_ids[k]))){
+                        fmt_check(g_hwnd,fallback_ids[k]);
+                        break;
+                    }
+                }
+            }
+            EnableNoFlash(noop_id,FALSE);
+            EnableNoFlash(ID_FMT_SAME,FALSE);
+        }
+    }
+
     /* Ensure something is always selected. If the currently selected button
      * is now disabled (greyed out by rate rules above), fall back to Same as input. */
     BOOL any_checked = FALSE;
     int fmt_ids[]={ID_FMT_SAME,ID_FMT_LINRAD,ID_FMT_WAVVIEWDX,
                    ID_FMT_SDRUNO,ID_FMT_SDRCONNECT,ID_FMT_SDRSHARP,
-                   ID_FMT_PERSEUS,ID_FMT_JAGUAR};
-    for(int i=0;i<8;i++){
+                   ID_FMT_PERSEUS,ID_FMT_JAGUAR,ID_FMT_SDRCONSOLE,ID_FMT_WINRAD};
+    for(int i=0;i<10;i++){
         HWND hf=GetDlgItem(g_hwnd,fmt_ids[i]);
-        if(hf && GetPropW(hf,L"chk") && IsWindowEnabled(hf)){
+        if(hf && IsDlgButtonChecked(g_hwnd,fmt_ids[i])==BST_CHECKED && IsWindowEnabled(hf)){
             any_checked=TRUE; break;
         }
     }
@@ -3816,20 +5114,91 @@ static void update_prediction(void)
                                  * (uint64_t)out_ch * (uint64_t)(out_bps/8);
             uint64_t max_bytes = 0xFFFFFFFFULL - 86;
             if(est_bytes > max_bytes){
-                uint64_t frames_per_part = max_bytes/((uint64_t)out_ch*(uint64_t)(out_bps/8));
-                if(est_sr>0) frames_per_part=(frames_per_part/est_sr)*est_sr;
-                uint64_t frames_total=(uint64_t)eff_secs*(uint64_t)est_sr;
-                int n_parts=frames_per_part>0?(int)((frames_total+frames_per_part-1)/frames_per_part):2;
-                g_outfile_warn=TRUE;
-                wchar_t info[80];
-                _snwprintf(info,80,L"  ℹ Output will be split into %d parts",n_parts);
-                wcscat(label,info);
+                /* split is normal for Perseus/Jaguar — no warning colour */
             }
         }
         SetWindowTextW(GetDlgItem(g_hwnd,ID_OUTFILE_STATIC),label);
         InvalidateRect(GetDlgItem(g_hwnd,ID_OUTFILE_STATIC),NULL,TRUE);
     } else {
         SetWindowTextW(GetDlgItem(g_hwnd,ID_OUTFILE_STATIC),L"Output: (unable to predict)");
+    }
+
+    /* ── Estimated output file size ── */
+    if(g_sample_rate > 0 && g_dur_secs > 0){
+        /* Effective duration after trim */
+        int eff_secs = g_dur_secs;
+        if(IsBtnChecked(g_hwnd,ID_MODE_TRIM)){
+            wchar_t ss[16],es[16];
+            GetWindowTextW(GetDlgItem(g_hwnd,ID_START_EDIT),ss,16);
+            GetWindowTextW(GetDlgItem(g_hwnd,ID_END_EDIT),es,16);
+            int sh=0,sm=0,ssc=0,eh=0,em=0,esc=0;
+            swscanf(ss,L"%2d%2d%2d",&sh,&sm,&ssc);
+            swscanf(es,L"%2d%2d%2d",&eh,&em,&esc);
+            int trim_secs=(eh*3600+em*60+esc)-(sh*3600+sm*60+ssc);
+            if(trim_secs>0 && trim_secs<eff_secs) eff_secs=trim_secs;
+        }
+        /* Output sample rate: use DDC output rate if DDC enabled */
+        int out_sr = g_sample_rate;
+        if(IsBtnChecked(g_hwnd,ID_DDC_CHECK)){
+            HWND hcb=GetDlgItem(g_hwnd,ID_DDC_BW);
+            int sel=(int)SendMessageW(hcb,CB_GETCURSEL,0,0);
+            if(sel>=0){
+                int fs_out=(int)SendMessageW(hcb,CB_GETITEMDATA,(WPARAM)sel,0);
+                if(fs_out>0) out_sr=fs_out;
+            }
+        }
+        /* Output channels */
+        int out_ch = (!IsBtnChecked(g_hwnd,ID_DDC_CHECK) &&
+                       IsBtnChecked(g_hwnd,ID_CHAN_DUAL)) ? 4 : 2;
+        /* Output bits per sample */
+        int out_bps = IsBtnChecked(g_hwnd,ID_OUT_24BIT) ? 3 : 2; /* bytes */
+        /* Jaguar output rate correction */
+        if(IsFmtChecked(g_hwnd,ID_FMT_JAGUAR) &&
+           out_sr != 1600000 && out_sr != 2000000)
+            out_sr = 1600000;
+        uint64_t est_bytes = (uint64_t)eff_secs * (uint64_t)out_sr
+                             * (uint64_t)out_ch * (uint64_t)out_bps;
+        /* Format nicely */
+        /* Check if output will be split (Perseus/Jaguar/SDRuno: 4GB RIFF limit) */
+        int out_fmt_sz = -1;
+        if(IsFmtChecked(g_hwnd,ID_FMT_PERSEUS))     out_fmt_sz=4;
+        else if(IsFmtChecked(g_hwnd,ID_FMT_JAGUAR)) out_fmt_sz=5;
+        else if(IsFmtChecked(g_hwnd,ID_FMT_SDRUNO)) out_fmt_sz=2;
+        else if(IsFmtChecked(g_hwnd,ID_FMT_WINRAD)) out_fmt_sz=8;
+        else if(IsFmtChecked(g_hwnd,ID_FMT_SDRCONSOLE)) out_fmt_sz=7;
+        /* SDR# always RF64 — never splits, so no out_fmt_sz entry needed */
+        else if(IsFmtChecked(g_hwnd,ID_FMT_SAME))   out_fmt_sz=g_fi_fmt;
+        /* SDR# (6) is always one RF64 file; SDR Console (7) splits only when RF64 is unticked */
+        BOOL may_split = (out_fmt_sz==4||out_fmt_sz==5||out_fmt_sz==2||out_fmt_sz==8||
+                          (out_fmt_sz==7 && !g_sdrconsole_rf64));
+        uint64_t max_bytes = 0xFFFFFFFFULL - 216; /* 4GB default */
+        if(out_fmt_sz==8){
+            int hdsdr_mode=(int)SendMessageW(GetDlgItem(g_hwnd,ID_WINRAD_MODE),CB_GETCURSEL,0,0);
+            if(hdsdr_mode==0) max_bytes=0x7FFFFFFFULL-216; /* 2GB */
+            else if(hdsdr_mode>=2) may_split=FALSE;        /* RF64: no split */
+        }
+        int n_files = 1;
+        if(may_split && est_bytes > max_bytes){
+            n_files = (int)((est_bytes + max_bytes - 1) / max_bytes);
+        }
+        wchar_t size_str[80];
+        if(est_bytes >= 1073741824ULL)
+            _snwprintf(size_str,80,L"Estimated output size: %.2f GB",
+                       (double)est_bytes/1073741824.0);
+        else if(est_bytes >= 1048576ULL)
+            _snwprintf(size_str,80,L"Estimated output size: %.1f MB",
+                       (double)est_bytes/1048576.0);
+        else
+            _snwprintf(size_str,80,L"Estimated output size: %.1f KB",
+                       (double)est_bytes/1024.0);
+        if(n_files > 1){
+            wchar_t nf[32];
+            _snwprintf(nf,32,L"  (%d files)",n_files);
+            wcsncat(size_str,nf,80-wcslen(size_str)-1);
+        }
+        SetWindowTextW(GetDlgItem(g_hwnd,ID_SIZE_STATIC),size_str);
+    } else {
+        SetWindowTextW(GetDlgItem(g_hwnd,ID_SIZE_STATIC),L"");
     }
 }
 
@@ -3901,8 +5270,9 @@ static DWORD run_one_job(const wchar_t *cmdline)
         if(quoted){ p++; start=p; while(*p&&*p!=L'"') p++; }
         else       { start=p;    while(*p&&*p!=L' ') p++; }
         int len=(int)(p-start);
-        WideCharToMultiByte(CP_UTF8,0,start,len,arg_store[argc],MAX_PATH-1,NULL,NULL);
-        arg_store[argc][MAX_PATH-1]='\0';
+        int nb=WideCharToMultiByte(CP_UTF8,0,start,len,arg_store[argc],MAX_PATH-1,NULL,NULL);
+        if(nb<0) nb=0;
+        arg_store[argc][nb]='\0';
         argv_buf[argc]=arg_store[argc];
         argc++;
         if(quoted&&*p==L'"') p++;
@@ -3946,7 +5316,10 @@ static DWORD WINAPI run_thread(LPVOID param)
 static DWORD WINAPI batch_thread(LPVOID param)
 {
     (void)param;
+    _batch_job_total = g_job_count;
+    _batch_start = time(NULL);
     for(int i=0;i<g_job_count;i++){
+        _batch_job_idx = i;
         if(!g_batch_run){
             /* Batch was cancelled before this job started */
             PostMessageW(g_hwnd,WM_BATCHSTATUS,(WPARAM)i,(LPARAM)_wcsdup(L"Cancelled"));
@@ -3968,8 +5341,9 @@ static DWORD WINAPI batch_thread(LPVOID param)
             i+1,g_job_count,g_jobs[i].input_short,g_jobs[i].cmdline);
         PostMessageW(g_hwnd,WM_APPENDLOG,0,(LPARAM)_wcsdup(hdr));
 
-        /* Reset progress */
-        PostMessageW(g_hwnd,WM_UPDATEPROG,0,0);
+        /* Progress starts at this job's slot floor — no reset to 0 */
+        { int slot = (_batch_job_total>1) ? 100/_batch_job_total : 100;
+          PostMessageW(g_hwnd,WM_UPDATEPROG,(WPARAM)(i*slot),0); }
 
         DWORD ec=run_one_job(g_jobs[i].cmdline);
 
@@ -4006,115 +5380,23 @@ static DWORD WINAPI batch_thread(LPVOID param)
             ec==0?L"completed":ec==1?L"skipped":L"failed");
         PostMessageW(g_hwnd,WM_APPENDLOG,0,(LPARAM)_wcsdup(done));
     }
+    _batch_job_total = 0; _batch_job_idx = 0; _batch_start = 0;
     PostMessageW(g_hwnd,WM_BATCHDONE,0,0);
     return 0;
 }
 
-/* ------------------------------------------------------------------ */
-/*  Segmented progress bar — owner-draw                               */
-/* ------------------------------------------------------------------ */
-static void draw_progress_bar(DRAWITEMSTRUCT *di)
+/* Progress bar is now a standard PROGRESS_CLASS control — no custom drawing needed */
+
+/* Run/Cancel are now standard BS_PUSHBUTTON — no custom drawing needed */
+/* Helper: update Run button label to reflect current state */
+static void update_run_btn_label(HWND hwnd)
 {
-    RECT r = di->rcItem;
-    int w = r.right - r.left;
-    int h = r.bottom - r.top;
-
-    HDC mdc = CreateCompatibleDC(di->hDC);
-    HBITMAP bmp = CreateCompatibleBitmap(di->hDC, w, h);
-    HBITMAP old_bmp = (HBITMAP)SelectObject(mdc, bmp);
-
-    /* Background */
-    RECT mr = {0, 0, w, h};
-    HBRUSH hbg = GetSysColorBrush(COLOR_BTNFACE);
-    FillRect(mdc, &mr, hbg);
-
-    /* LED segments — 8px wide, no gap, full height minus 2px top/bottom */
-    int seg_w=8, gap=0, pitch=seg_w+gap;
-    int seg_top=2, seg_bot=h-2;
-    int n_segs=(w+gap)/pitch;
-    int filled=(g_progress*n_segs+50)/100;
-
-    for(int i=0;i<n_segs;i++){
-        int x=i*pitch;
-        if(i<filled){
-            /* Amber LED segments */
-            RECT top={x, seg_top,   x+seg_w, seg_top+(seg_bot-seg_top)/2};
-            RECT bot={x, top.bottom,x+seg_w, seg_bot};
-            HBRUSH hb1=CreateSolidBrush(RGB(255,180,0));   /* bright amber top */
-            HBRUSH hb2=CreateSolidBrush(RGB(200,120,0));   /* dimmer bottom */
-            FillRect(mdc,&top,hb1);
-            FillRect(mdc,&bot,hb2);
-            DeleteObject(hb1); DeleteObject(hb2);
-        } else {
-            /* Unlit LED — light grey */
-            RECT sr={x, seg_top, x+seg_w, seg_bot};
-            HBRUSH hb=CreateSolidBrush(RGB(200,205,210));
-            FillRect(mdc,&sr,hb);
-            DeleteObject(hb);
-        }
-    }
-
-    BitBlt(di->hDC, r.left, r.top, w, h, mdc, 0, 0, SRCCOPY);
-    SelectObject(mdc, old_bmp);
-    DeleteObject(bmp);
-    DeleteDC(mdc);
-}
-
-/* ------------------------------------------------------------------ */
-/*  Coloured Run button — owner-draw                                  */
-/* ------------------------------------------------------------------ */
-static void draw_run_button(DRAWITEMSTRUCT *di)
-{
-    BOOL disabled=(di->itemState&ODS_DISABLED)!=0;
-    BOOL pressed =(di->itemState&ODS_SELECTED)!=0;
-    COLORREF bg, txt, border;
-    const wchar_t *label;
-    if(disabled){
-        bg=GetSysColor(COLOR_BTNFACE); txt=GetSysColor(COLOR_GRAYTEXT); border=GetSysColor(COLOR_BTNSHADOW);
-        label=L"Run";
-    } else if(!g_running){
-        bg=pressed?CLR_RUN_HOT:CLR_RUN_BG; txt=CLR_RUN_TEXT;
-        border=RGB(0,84,153); label=L"Run";
-    } else if(g_pause){
-        bg=pressed?CLR_RESUME_HOT:CLR_RESUME_BG; txt=CLR_RUN_TEXT;
-        border=RGB(0,84,153); label=L"Resume";
-    } else {
-        bg=pressed?CLR_PAUSE_HOT:CLR_PAUSE_BG; txt=CLR_RUN_TEXT;
-        border=RGB(140,80,0); label=L"Pause";
-    }
-    HBRUSH hbr=CreateSolidBrush(bg);
-    FillRect(di->hDC,&di->rcItem,hbr); DeleteObject(hbr);
-    HPEN hp=CreatePen(PS_SOLID,1,border);
-    HPEN op=(HPEN)SelectObject(di->hDC,hp);
-    HBRUSH ob=(HBRUSH)SelectObject(di->hDC,GetStockObject(NULL_BRUSH));
-    RECT r=di->rcItem; r.right--; r.bottom--;
-    Rectangle(di->hDC,r.left,r.top,r.right,r.bottom);
-    SelectObject(di->hDC,op); SelectObject(di->hDC,ob); DeleteObject(hp);
-    SetBkMode(di->hDC,TRANSPARENT);
-    SetTextColor(di->hDC,txt);
-    if(g_font_bold) SelectObject(di->hDC,g_font_bold);
-    DrawTextW(di->hDC,label,-1,&di->rcItem,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
-}
-
-static void draw_cancel_button(DRAWITEMSTRUCT *di)
-{
-    BOOL pressed  = (di->itemState&ODS_SELECTED)!=0;
-    BOOL disabled = (di->itemState&ODS_DISABLED)!=0;
-    COLORREF bg, txt;
-    if(disabled){ bg=GetSysColor(COLOR_BTNFACE); txt=GetSysColor(COLOR_GRAYTEXT); }
-    else        { bg=pressed?CLR_CANCEL_HOT:CLR_CANCEL_BG; txt=CLR_RUN_TEXT; }
-    HBRUSH hbr=CreateSolidBrush(bg);
-    FillRect(di->hDC,&di->rcItem,hbr); DeleteObject(hbr);
-    HPEN hp=CreatePen(PS_SOLID,1,disabled?GetSysColor(COLOR_BTNSHADOW):RGB(140,30,30));
-    HPEN op=(HPEN)SelectObject(di->hDC,hp);
-    HBRUSH ob=(HBRUSH)SelectObject(di->hDC,GetStockObject(NULL_BRUSH));
-    RECT r=di->rcItem; r.right--; r.bottom--;
-    Rectangle(di->hDC,r.left,r.top,r.right,r.bottom);
-    SelectObject(di->hDC,op); SelectObject(di->hDC,ob); DeleteObject(hp);
-    SetBkMode(di->hDC,TRANSPARENT);
-    SetTextColor(di->hDC,txt);
-    if(g_font_bold) SelectObject(di->hDC,g_font_bold);
-    DrawTextW(di->hDC,L"Cancel",-1,&di->rcItem,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+    HWND hb=GetDlgItem(hwnd,ID_RUN);
+    if(!hb) return;
+    if(!g_running && g_run_failed) SetWindowTextW(hb,L"Failed!");
+    else if(!g_running)            SetWindowTextW(hb,L"Run");
+    else if(g_pause)               SetWindowTextW(hb,L"Resume");
+    else                           SetWindowTextW(hb,L"Pause");
 }
 
 /* ------------------------------------------------------------------ */
@@ -4163,37 +5445,23 @@ static void draw_dark_button(DRAWITEMSTRUCT *di)
 
 }
 
-/* Set the "checked" property on one button and clear it on a list of siblings.
-   Also calls BM_SETCHECK so IsDlgButtonChecked() still works throughout the code. */
-/* Set one button checked (green) without a group — for checkboxes */
-/* Drop-in replacement for CheckRadioButton that also sets the green prop.
-   Iterates from id_first to id_last (must be contiguous IDs) and checks only id_check. */
+/* Check one radio in a contiguous ID range using CheckRadioButton */
 static void radio_check(HWND hwnd, int id_first, int id_last, int id_check)
 {
-    for(int id=id_first;id<=id_last;id++){
-        HWND h=GetDlgItem(hwnd,id);
-        if(!h) continue;
-        BOOL on=(id==id_check);
-        if(on) SetPropW(h,L"chk",(HANDLE)1);
-        else   RemovePropW(h,L"chk");
-        SendMessageW(h,BM_SETCHECK,on?BST_CHECKED:BST_UNCHECKED,0);
-        InvalidateRect(h,NULL,FALSE);
-    }
+    CheckRadioButton(hwnd,id_first,id_last,id_check);
 }
 
 static void fmt_check(HWND hwnd, int id_check)
 {
     static const int fmts[]={ID_FMT_SAME,ID_FMT_LINRAD,ID_FMT_WAVVIEWDX,
-        ID_FMT_SDRUNO,ID_FMT_SDRCONNECT,ID_FMT_SDRSHARP,ID_FMT_PERSEUS,ID_FMT_JAGUAR};
-    btn_check_group(hwnd,id_check,fmts,8);
+        ID_FMT_SDRUNO,ID_FMT_SDRCONNECT,ID_FMT_SDRSHARP,ID_FMT_PERSEUS,
+        ID_FMT_JAGUAR,ID_FMT_SDRCONSOLE,ID_FMT_WINRAD};
+    btn_check_group(hwnd,id_check,fmts,10);
 }
 
-/* BS_OWNERDRAW buttons ignore BM_SETCHECK, so IsDlgButtonChecked() always
-   returns 0 for them. Use GetPropW(L"chk") instead for all owner-drawn buttons. */
 static BOOL IsBtnChecked(HWND hwnd, int id)
 {
-    HWND h=GetDlgItem(hwnd,id);
-    return h && GetPropW(h,L"chk")!=NULL;
+    return IsDlgButtonChecked(hwnd,id)==BST_CHECKED;
 }
 static BOOL IsFmtChecked(HWND hwnd, int id)
 {
@@ -4202,24 +5470,13 @@ static BOOL IsFmtChecked(HWND hwnd, int id)
 
 static void btn_set_check(HWND hwnd, int id, BOOL on)
 {
-    HWND h=GetDlgItem(hwnd,id);
-    if(!h) return;
-    if(on) SetPropW(h,L"chk",(HANDLE)1);
-    else   RemovePropW(h,L"chk");
-    SendMessageW(h,BM_SETCHECK,on?BST_CHECKED:BST_UNCHECKED,0);
-    InvalidateRect(h,NULL,FALSE);
+    CheckDlgButton(hwnd,id,on?BST_CHECKED:BST_UNCHECKED);
 }
 
 static void btn_check_group(HWND hwnd, int checked_id, const int *ids, int n)
 {
     for(int i=0;i<n;i++){
-        HWND h=GetDlgItem(hwnd,ids[i]);
-        if(!h) continue;
-        BOOL on=(ids[i]==checked_id);
-        if(on) SetPropW(h,L"chk",(HANDLE)1);
-        else   RemovePropW(h,L"chk");
-        SendMessageW(h,BM_SETCHECK,on?BST_CHECKED:BST_UNCHECKED,0);
-        InvalidateRect(h,NULL,FALSE);
+        CheckDlgButton(hwnd,ids[i],(ids[i]==checked_id)?BST_CHECKED:BST_UNCHECKED);
     }
 }
 
@@ -4236,17 +5493,15 @@ static HWND mk_edit(HWND p,int id,int x,int y,int w,int h,BOOL multi,BOOL ro)
 { DWORD s=WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL;
   if(multi) s|=ES_MULTILINE|ES_AUTOVSCROLL|WS_VSCROLL|ES_READONLY|ES_NOHIDESEL;
   if(ro) s|=ES_READONLY;
-  HWND hw=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"",s,x,y,w,h,p,(HMENU)(INT_PTR)id,g_hinst,NULL);
+  HWND hw=CreateWindowExW(0,L"EDIT",L"",s|WS_BORDER,x,y,w,h,p,(HMENU)(INT_PTR)id,g_hinst,NULL);
   SendMessageW(hw,WM_SETFONT,(WPARAM)(multi?g_font_mono:g_font),FALSE); return hw; }
 
 static HWND mk_btn(HWND p,int id,const wchar_t *t,int x,int y,int w,int h,DWORD extra)
 {
-    /* All push buttons are owner-drawn for consistent dark appearance.
-       Explicitly owner-draw callers (ID_RUN, ID_CANCEL) pass BS_OWNERDRAW directly. */
+    /* Use standard push buttons; only Run/Cancel are explicitly owner-drawn */
     DWORD s = WS_CHILD|WS_VISIBLE|WS_TABSTOP;
-    if(extra & BS_OWNERDRAW)      s |= BS_OWNERDRAW;
-    else if(extra & BS_PUSHBUTTON) s |= BS_OWNERDRAW;  /* upgrade to owner-draw */
-    else                           s |= extra;           /* radio/check pass-through */
+    if(extra & BS_OWNERDRAW) s |= BS_OWNERDRAW;
+    else                     s |= BS_PUSHBUTTON;
     HWND hw=CreateWindowExW(0,L"BUTTON",t,s,x,y,w,h,p,(HMENU)(INT_PTR)id,g_hinst,NULL);
     SendMessageW(hw,WM_SETFONT,(WPARAM)g_font,FALSE);
     return hw;
@@ -4255,147 +5510,174 @@ static HWND mk_btn(HWND p,int id,const wchar_t *t,int x,int y,int w,int h,DWORD 
 
 
 
-/* Owner-draw radio button */
-static void draw_radio(DRAWITEMSTRUCT *di)
+/* Subclass proc for radio buttons and checkboxes — draws coloured text */
+static LRESULT CALLBACK radio_subclass_proc(HWND hw, UINT msg, WPARAM wp, LPARAM lp)
 {
-    HDC dc=di->hDC;
-    RECT r=di->rcItem;
-    BOOL checked=SendMessageW(di->hwndItem,BM_GETCHECK,0,0)==BST_CHECKED;
-    BOOL disabled=(di->itemState&ODS_DISABLED)!=0;
-    BOOL hot=(di->itemState&ODS_HOTLIGHT)!=0;
-
-    /* Background */
-    FillRect(dc,&r,GetSysColorBrush(COLOR_BTNFACE));
-
-    /* Circle: 13x13, vertically centred */
-    int cy=(r.top+r.bottom)/2;
-    int cx=r.left+7;
-    int cr2=6; /* radius */
-    RECT box={cx-cr2,cy-cr2,cx+cr2,cy+cr2};
-
-    /* Outer ring */
-    COLORREF border = hot ? CLR_ACCENT : (disabled ? CLR_SEP : CLR_ACCENT_DIM);
-    HPEN hp=CreatePen(PS_SOLID,1,border);
-    HPEN op=(HPEN)SelectObject(dc,hp);
-    HBRUSH ob=(HBRUSH)SelectObject(dc,GetStockObject(NULL_BRUSH));
-    Ellipse(dc,box.left,box.top,box.right,box.bottom);
-    SelectObject(dc,op); SelectObject(dc,ob); DeleteObject(hp);
-
-    /* Inner fill */
-    HPEN hp2=CreatePen(PS_NULL,0,0);
-    op=(HPEN)SelectObject(dc,hp2);
-    COLORREF dot_col = checked ? RGB(30,80,45) : CLR_EDIT_BG;
-    HBRUSH hfill=CreateSolidBrush(dot_col);
-    ob=(HBRUSH)SelectObject(dc,hfill);
-    if(checked){
-        int d=3;
-        Ellipse(dc,box.left+d,box.top+d,box.right-d,box.bottom-d);
-    }
-    SelectObject(dc,op); SelectObject(dc,ob);
-    DeleteObject(hp2); DeleteObject(hfill);
-
-    /* Label */
-    COLORREF txt=disabled?CLR_TEXT_DIM:(hot?CLR_ACCENT_HOT:CLR_TEXT);
-    SetTextColor(dc,txt);
-    SetBkMode(dc,TRANSPARENT);
-    if(g_font) SelectObject(dc,g_font);
-    RECT tr=r; tr.left=cx+cr2+5; tr.right-=2;
-    wchar_t buf[128]={0}; GetWindowTextW(di->hwndItem,buf,128);
-    DrawTextW(dc,buf,-1,&tr,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
-}
-
-/* Owner-draw checkbox */
-static void draw_check(DRAWITEMSTRUCT *di)
-{
-    HDC dc=di->hDC;
-    RECT r=di->rcItem;
-    BOOL checked=SendMessageW(di->hwndItem,BM_GETCHECK,0,0)==BST_CHECKED;
-    BOOL disabled=(di->itemState&ODS_DISABLED)!=0;
-    BOOL hot=(di->itemState&ODS_HOTLIGHT)!=0;
-
-    FillRect(dc,&r,GetSysColorBrush(COLOR_BTNFACE));
-
-    int cy=(r.top+r.bottom)/2;
-    int bx=r.left+1, bw=12;
-    RECT box={bx,cy-6,bx+bw,cy+6};
-
-    /* Box border */
-    COLORREF border=hot?CLR_ACCENT:(disabled?CLR_SEP:CLR_ACCENT_DIM);
-    HPEN hp=CreatePen(PS_SOLID,1,border);
-    HPEN op=(HPEN)SelectObject(dc,hp);
-    HBRUSH hfill=CreateSolidBrush(CLR_EDIT_BG);
-    HBRUSH ob=(HBRUSH)SelectObject(dc,hfill);
-    Rectangle(dc,box.left,box.top,box.right,box.bottom);
-    SelectObject(dc,op); SelectObject(dc,ob);
-    DeleteObject(hp); DeleteObject(hfill);
-
-    /* Tick + green fill when checked */
-    if(checked){
-        HBRUSH hgreen=CreateSolidBrush(disabled?RGB(30,55,38):RGB(30,80,45));
-        FillRect(dc,&box,hgreen); DeleteObject(hgreen);
-        HPEN htick=CreatePen(PS_SOLID,2,RGB(255,255,255));
-        op=(HPEN)SelectObject(dc,htick);
-        MoveToEx(dc,box.left+2,cy,NULL);
-        LineTo(dc,box.left+5,cy+4);
-        LineTo(dc,box.right-2,box.top+2);
-        SelectObject(dc,op); DeleteObject(htick);
-    }
-
-    SetTextColor(dc,disabled?CLR_TEXT_DIM:(hot?CLR_ACCENT_HOT:CLR_TEXT));
-    SetBkMode(dc,TRANSPARENT);
-    if(g_font) SelectObject(dc,g_font);
-    RECT tr=r; tr.left=box.right+6;
-    wchar_t buf[128]={0}; GetWindowTextW(di->hwndItem,buf,128);
-    DrawTextW(dc,buf,-1,&tr,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
-}
-
-/* Subclass proc for radio buttons and checkboxes — intercepts WM_PAINT
-   so we can dark-draw them while still using BS_AUTORADIOBUTTON/BS_AUTOCHECKBOX
-   for correct check-state management. */
-static LRESULT CALLBACK radio_subclass(HWND hw,UINT msg,WPARAM wp,LPARAM lp,
-                                        UINT_PTR uid,DWORD_PTR data)
-{
-    (void)uid; (void)data;
-    /* BM_SETCHECK/BM_GETCHECK via prop so IsDlgButtonChecked() works */
-    if(msg==BM_SETCHECK){
-        if(wp==BST_CHECKED) SetPropW(hw,L"chk",(HANDLE)1);
-        else                RemovePropW(hw,L"chk");
-        InvalidateRect(hw,NULL,FALSE);
+    if(msg==WM_PAINT){
+        PAINTSTRUCT ps; HDC hdc=BeginPaint(hw,&ps);
+        RECT rc; GetClientRect(hw,&rc);
+        /* Background — match the card colour so no flash on repaint */
+        FillRect(hdc,&rc,g_hbr_card);
+        BOOL checked=(SendMessageW(hw,BM_GETCHECK,0,0)==BST_CHECKED);
+        BOOL is_radio=((GetWindowLongW(hw,GWL_STYLE)&0xFF)==BS_AUTORADIOBUTTON);
+        int ctlid=(int)GetDlgCtrlID(hw);
+        /* Dual tuner gets rich green when selected, others get gold */
+        COLORREF clr_sel=(ctlid==ID_CHAN_DUAL) ? RGB(60,210,100) : CLR_TEXT_SEL;
+        int dot=13; /* size of radio dot / checkbox */
+        int cy=rc.top+(rc.bottom-rc.top-dot)/2;
+        if(is_radio){
+            /* Draw circle outline */
+            HPEN hp=CreatePen(PS_SOLID,1,checked?clr_sel:RGB(80,90,110));
+            HPEN op=(HPEN)SelectObject(hdc,hp);
+            HBRUSH ob=(HBRUSH)SelectObject(hdc,GetStockObject(NULL_BRUSH));
+            Ellipse(hdc,rc.left,cy,rc.left+dot,cy+dot);
+            SelectObject(hdc,op); SelectObject(hdc,ob); DeleteObject(hp);
+            /* Fill dot if checked */
+            if(checked){
+                HBRUSH hbf=CreateSolidBrush(clr_sel);
+                RECT inner={rc.left+3,cy+3,rc.left+dot-3,cy+dot-3};
+                FillRect(hdc,&inner,hbf); DeleteObject(hbf);
+            }
+        } else {
+            /* Checkbox square */
+            HPEN hp=CreatePen(PS_SOLID,1,checked?clr_sel:RGB(80,90,110));
+            HPEN op=(HPEN)SelectObject(hdc,hp);
+            HBRUSH ob=(HBRUSH)SelectObject(hdc,GetStockObject(NULL_BRUSH));
+            Rectangle(hdc,rc.left,cy,rc.left+dot,cy+dot);
+            SelectObject(hdc,op); SelectObject(hdc,ob); DeleteObject(hp);
+            if(checked){
+                /* Tick mark */
+                HPEN htick=CreatePen(PS_SOLID,2,clr_sel);
+                HPEN otick=(HPEN)SelectObject(hdc,htick);
+                MoveToEx(hdc,rc.left+2,cy+6,NULL); LineTo(hdc,rc.left+5,cy+9);
+                LineTo(hdc,rc.left+11,cy+3);
+                SelectObject(hdc,otick); DeleteObject(htick);
+            }
+        }
+        /* Text */
+        wchar_t txt[128]={0}; GetWindowTextW(hw,txt,128);
+        SetBkMode(hdc,TRANSPARENT);
+        SetTextColor(hdc, checked ? clr_sel : CLR_TEXT_DIM);
+        if(g_font) SelectObject(hdc,g_font);
+        RECT tr={rc.left+dot+6, rc.top, rc.right, rc.bottom};
+        DrawTextW(hdc,txt,-1,&tr,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+        EndPaint(hw,&ps);
         return 0;
     }
-    if(msg==BM_GETCHECK){
-        return GetPropW(hw,L"chk") ? BST_CHECKED : BST_UNCHECKED;
+    /* Suppress default background erase to prevent white flash */
+    if(msg==WM_ERASEBKGND) return 1;
+    /* EnableWindow triggers a system repaint — suppress the erase, let default handle state */
+    if(msg==WM_ENABLE){
+        InvalidateRect(hw,NULL,FALSE);
+        /* fall through to default so enable state is properly updated */
     }
-    /* Drawing is handled by WM_DRAWITEM in the parent (BS_OWNERDRAW).
-       Just pass everything else through. */
-    return DefSubclassProc(hw,msg,wp,lp);
+    /* Repaint on focus change */
+    if(msg==WM_SETFOCUS || msg==WM_KILLFOCUS){
+        InvalidateRect(hw,NULL,FALSE);
+        return CallWindowProcW(g_radio_orig_proc,hw,msg,wp,lp);
+    }
+    if(msg==WM_LBUTTONUP || msg==WM_KEYUP){
+        LRESULT r=CallWindowProcW(g_radio_orig_proc,hw,msg,wp,lp);
+        InvalidateRect(hw,NULL,FALSE);
+        /* Also invalidate siblings in same group so they update */
+        HWND sib=GetWindow(hw,GW_HWNDNEXT);
+        while(sib){
+            DWORD sty=GetWindowLongW(sib,GWL_STYLE);
+            if((sty&0xFF)==BS_AUTORADIOBUTTON && !(sty&WS_GROUP)) {
+                InvalidateRect(sib,NULL,FALSE);
+                sib=GetWindow(sib,GW_HWNDNEXT);
+            } else break;
+        }
+        sib=GetWindow(hw,GW_HWNDPREV);
+        while(sib){
+            DWORD sty=GetWindowLongW(sib,GWL_STYLE);
+            if((sty&0xFF)==BS_AUTORADIOBUTTON && !(sty&WS_GROUP)) {
+                InvalidateRect(sib,NULL,FALSE);
+                sib=GetWindow(sib,GW_HWNDPREV);
+            } else break;
+        }
+        return r;
+    }
+    return CallWindowProcW(g_radio_orig_proc,hw,msg,wp,lp);
 }
 
 static HWND mk_radio(HWND p,int id,const wchar_t *t,int x,int y,int w,int h,BOOL first)
-{ (void)first;
-  /* BS_OWNERDRAW for visual; subclass intercepts BM_SETCHECK/GETCHECK */
-  HWND hw=CreateWindowExW(0,L"BUTTON",t,WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW,
-      x,y,w,h,p,(HMENU)(INT_PTR)id,g_hinst,NULL);
+{ DWORD s=WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTORADIOBUTTON;
+  if(first) s|=WS_GROUP;
+  HWND hw=CreateWindowExW(0,L"BUTTON",t,s,x,y,w,h,p,(HMENU)(INT_PTR)id,g_hinst,NULL);
   SendMessageW(hw,WM_SETFONT,(WPARAM)g_font,FALSE);
-  SetWindowSubclass(hw,radio_subclass,1,0);
+  /* Subclass to draw coloured text */
+  if(!g_radio_orig_proc)
+      g_radio_orig_proc=(WNDPROC)GetWindowLongPtrW(hw,GWLP_WNDPROC);
+  SetWindowLongPtrW(hw,GWLP_WNDPROC,(LONG_PTR)radio_subclass_proc);
   return hw; }
 
 static HWND mk_check(HWND p,int id,const wchar_t *t,int x,int y,int w,int h)
-{ HWND hw=CreateWindowExW(0,L"BUTTON",t,WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW,
+{ HWND hw=CreateWindowExW(0,L"BUTTON",t,WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX|BS_NOTIFY,
       x,y,w,h,p,(HMENU)(INT_PTR)id,g_hinst,NULL);
   SendMessageW(hw,WM_SETFONT,(WPARAM)g_font,FALSE);
-  SetWindowSubclass(hw,radio_subclass,1,0);
+  if(!g_radio_orig_proc)
+      g_radio_orig_proc=(WNDPROC)GetWindowLongPtrW(hw,GWLP_WNDPROC);
+  SetWindowLongPtrW(hw,GWLP_WNDPROC,(LONG_PTR)radio_subclass_proc);
   return hw; }
 
-/* Dark-theme section header: accent-coloured label + horizontal rule.
-   The 'h' parameter is accepted but ignored (kept for call-site compat). */
+/* Standard groupbox with border */
+/* Groupbox subclass — suppress the default border paint; parent WM_PAINT draws
+   a rounded card outline instead.  Label text is still drawn by DefWindowProc. */
+static WNDPROC g_grp_orig_proc = NULL;
+static LRESULT CALLBACK grp_subclass_proc(HWND hw,UINT msg,WPARAM wp,LPARAM lp)
+{
+    if(msg==WM_PAINT){
+        PAINTSTRUCT ps; HDC hdc=BeginPaint(hw,&ps);
+        RECT rc; GetClientRect(hw,&rc);
+        /* Rounded card fill */
+        HBRUSH hbr=CreateSolidBrush(CLR_CARD);
+        HPEN hpen=CreatePen(PS_SOLID,1,CLR_CARD_BORDER);
+        HPEN hold_pen=(HPEN)SelectObject(hdc,hpen);
+        HBRUSH hold_br=(HBRUSH)SelectObject(hdc,hbr);
+        RoundRect(hdc,rc.left,rc.top,rc.right,rc.bottom,10,10);
+        /* Accent stripe */
+        HPEN hstripe=CreatePen(PS_SOLID,3,CLR_STRIPE);
+        SelectObject(hdc,hstripe);
+        SelectObject(hdc,GetStockObject(NULL_BRUSH));
+        MoveToEx(hdc,rc.left+5,rc.top+14,NULL);
+        LineTo(hdc,rc.left+5,rc.bottom-6);
+        SelectObject(hdc,hold_pen);
+        SelectObject(hdc,hold_br);
+        DeleteObject(hbr);
+        DeleteObject(hpen);
+        DeleteObject(hstripe);
+        /* Label text */
+        wchar_t txt[128]={0};
+        GetWindowTextW(hw,txt,128);
+        if(txt[0]){
+            HFONT hf=(HFONT)SendMessageW(hw,WM_GETFONT,0,0);
+            HFONT hfold=(HFONT)SelectObject(hdc,hf);
+            SetTextColor(hdc,CLR_GROUP_LABEL);
+            SetBkMode(hdc,TRANSPARENT);
+            RECT tr={14,2,rc.right-4,18};
+            DrawTextW(hdc,txt,-1,&tr,DT_LEFT|DT_SINGLELINE|DT_VCENTER);
+            SelectObject(hdc,hfold);
+        }
+        EndPaint(hw,&ps);
+        return 0;
+    }
+    if(msg==WM_ERASEBKGND) return 1;
+    return CallWindowProcW(g_grp_orig_proc,hw,msg,wp,lp);
+}
+
 static HWND mk_group(HWND p,const wchar_t *t,int x,int y,int w,int h)
 {
-    (void)h;
-    /* Section label coloured in accent; ID assigned by caller */
-    HWND hw=CreateWindowExW(0,L"STATIC",t,WS_CHILD|WS_VISIBLE|SS_LEFT,
-        x,y,w,18,p,NULL,g_hinst,NULL);
-    SendMessageW(hw,WM_SETFONT,(WPARAM)g_font,FALSE);
+    HWND hw=CreateWindowExW(0,L"BUTTON",t,
+        WS_CHILD|WS_VISIBLE|BS_GROUPBOX,
+        x,y,w,h,p,NULL,g_hinst,NULL);
+    SendMessageW(hw,WM_SETFONT,(WPARAM)g_font_bold,FALSE);
+    SetWindowTheme(hw,L"",L"");
+    /* Subclass to suppress default border */
+    if(!g_grp_orig_proc)
+        g_grp_orig_proc=(WNDPROC)SetWindowLongPtrW(hw,GWLP_WNDPROC,(LONG_PTR)grp_subclass_proc);
+    else
+        SetWindowLongPtrW(hw,GWLP_WNDPROC,(LONG_PTR)grp_subclass_proc);
     return hw;
 }
 
@@ -4422,6 +5704,8 @@ static int populate_bw_dropdown(HWND hwnd, int fs_in, int out_fmt)
 {
     BOOL perseus_out = (out_fmt==FMT_PERSEUS);
     static const int perseus_native[]={125000,250000,500000,1000000,0};
+    BOOL jaguar_out  = (out_fmt==FMT_JAGUAR);
+    static const int jaguar_native[]={1600000,2000000,0};
 
     HWND hcb = GetDlgItem(hwnd, ID_DDC_BW);
     if(!hcb) return 0;
@@ -4466,6 +5750,15 @@ static int populate_bw_dropdown(HWND hwnd, int fs_in, int out_fmt)
      * and the decimation ratio D = fs_in/rate is reasonable (<= 200).
      * For Perseus output restrict to native rates only. */
     int rates[128]; int nrates=0;
+    /* Jaguar output: only its native rates (1.6 MHz / 2 MHz), and only
+       those below the input rate */
+    if(jaguar_out){
+        for(int j=0;jaguar_native[j];j++){
+            int r=jaguar_native[j];
+            if(r < fs_in && fs_in / r <= 200) rates[nrates++] = r;
+        }
+    }
+    else
     for(int k=0; cand[k] && nrates<127; k++){
         int r = cand[k];
         if(r >= fs_in) continue;          /* must decimate */
@@ -4527,7 +5820,12 @@ static void auto_detect_sequence(HWND hwnd)
     RecInfo ri; LinradHdr lh;
     int ok=detect_input(primary,&ri,fp,&lh);
     fclose(fp);
-    if(!ok||ri.epoch==0||ri.sample_rate==0||ri.data_bytes==0) return;
+    if(!ok||ri.sample_rate==0||ri.data_bytes==0) return;
+
+    /* SDR Console sequential files all share the same timestamp in their
+       filename; they are ordered by the NNN suffix, not by epoch. */
+    int pri_seq_idx = (ri.fmt==FMT_SDRCONSOLE) ? sdrconsole_seq_index(primary) : -1;
+    BOOL sdrc_indexed = (pri_seq_idx >= 0);
 
     int bps=(ri.bits_per_sample>0)?ri.bits_per_sample:16;
     int64_t pri_end = ri.epoch +
@@ -4547,7 +5845,12 @@ static void auto_detect_sequence(HWND hwnd)
     HANDLE hf=FindFirstFileW(pattern,&fd);
     if(hf==INVALID_HANDLE_VALUE) return;
 
-    typedef struct { wchar_t path[MAX_PATH]; int64_t start; int64_t end; BOOL used; } Cand;
+    typedef struct {
+        wchar_t path[MAX_PATH];
+        int64_t start; int64_t end;
+        int seq_idx;   /* NNN index for SDR Console, -1 otherwise */
+        BOOL used;
+    } Cand;
     Cand *cands=(Cand*)calloc(512,sizeof(Cand));
     if(!cands){ FindClose(hf); return; }
     int ncands=0;
@@ -4560,21 +5863,35 @@ static void auto_detect_sequence(HWND hwnd)
 
         char cp_utf8[MAX_PATH*3];
         WideCharToMultiByte(CP_UTF8,0,cp,-1,cp_utf8,sizeof(cp_utf8),NULL,NULL);
-        FILE *fp2=fopen(cp_utf8,"rb");
-        if(!fp2) continue;
-        RecInfo ri2; LinradHdr lh2;
-        int ok2=detect_input(cp_utf8,&ri2,fp2,&lh2);
-        fclose(fp2);
-        if(!ok2) continue;
-        if(ri2.fmt!=ri.fmt||ri2.sample_rate!=ri.sample_rate) continue;
-        if(ri2.epoch==0||ri2.data_bytes==0) continue;
-        int bps2=(ri2.bits_per_sample>0)?ri2.bits_per_sample:16;
-        if(ncands<512){
-            wcsncpy(cands[ncands].path,cp,MAX_PATH-1);
-            cands[ncands].start=ri2.epoch;
-            cands[ncands].end=ri2.epoch+(int64_t)(ri2.data_bytes/
-                ((uint64_t)ri2.num_channels*(uint64_t)(bps2/8)*(uint64_t)ri2.sample_rate));
-            ncands++;
+
+        if(sdrc_indexed){
+            /* For SDR Console: match by index only — no need to open file */
+            int idx=sdrconsole_seq_index(cp_utf8);
+            if(idx<=pri_seq_idx) continue; /* only files after primary */
+            if(ncands<512){
+                wcsncpy(cands[ncands].path,cp,MAX_PATH-1);
+                cands[ncands].seq_idx=idx;
+                cands[ncands].start=0; cands[ncands].end=0;
+                ncands++;
+            }
+        } else {
+            FILE *fp2=fopen(cp_utf8,"rb");
+            if(!fp2) continue;
+            RecInfo ri2; LinradHdr lh2;
+            int ok2=detect_input(cp_utf8,&ri2,fp2,&lh2);
+            fclose(fp2);
+            if(!ok2) continue;
+            if(ri2.fmt!=ri.fmt||ri2.sample_rate!=ri.sample_rate) continue;
+            if(ri2.epoch==0||ri2.data_bytes==0) continue;
+            int bps2=(ri2.bits_per_sample>0)?ri2.bits_per_sample:16;
+            if(ncands<512){
+                wcsncpy(cands[ncands].path,cp,MAX_PATH-1);
+                cands[ncands].start=ri2.epoch;
+                cands[ncands].end=ri2.epoch+(int64_t)(ri2.data_bytes/
+                    ((uint64_t)ri2.num_channels*(uint64_t)(bps2/8)*(uint64_t)ri2.sample_rate));
+                cands[ncands].seq_idx=-1;
+                ncands++;
+            }
         }
     } while(FindNextFileW(hf,&fd)&&ncands<512);
     FindClose(hf);
@@ -4588,25 +5905,48 @@ static void auto_detect_sequence(HWND hwnd)
     g_seq_count=0;
     SendDlgItemMessageW(hwnd,ID_SEQ_LIST,LB_RESETCONTENT,0,0);
 
-    /* Chain: greedily find next file within 5-second gap */
-    int64_t chain_end=pri_end;
-    BOOL found=TRUE;
-    while(found && g_seq_count<SEQ_MAX-1){
-        found=FALSE;
-        int best=-1; int64_t best_gap=6; /* max 5s gap */
-        for(int i=0;i<ncands;i++){
-            if(cands[i].used) continue;
-            int64_t gap=cands[i].start-chain_end;
-            if(gap>=0 && gap<best_gap){ best_gap=gap; best=i; }
+    if(sdrc_indexed){
+        /* SDR Console: add candidates in ascending NNN order */
+        int next_idx=pri_seq_idx+1;
+        BOOL found2=TRUE;
+        while(found2 && g_seq_count<SEQ_MAX-1){
+            found2=FALSE;
+            for(int i=0;i<ncands;i++){
+                if(cands[i].used) continue;
+                if(cands[i].seq_idx==next_idx){
+                    wcsncpy(g_seq_paths[g_seq_count],cands[i].path,MAX_PATH-1);
+                    g_seq_count++;
+                    const wchar_t *fn=wcsrchr(cands[i].path,L'\\');
+                    SendDlgItemMessageW(hwnd,ID_SEQ_LIST,LB_ADDSTRING,0,
+                        (LPARAM)(fn?fn+1:cands[i].path));
+                    cands[i].used=TRUE;
+                    next_idx++;
+                    found2=TRUE;
+                    break;
+                }
+            }
         }
-        if(best>=0){
-            wcsncpy(g_seq_paths[g_seq_count],cands[best].path,MAX_PATH-1);
-            g_seq_count++;
-            const wchar_t *fn=wcsrchr(cands[best].path,L'\\');
-            SendDlgItemMessageW(hwnd,ID_SEQ_LIST,LB_ADDSTRING,0,(LPARAM)(fn?fn+1:cands[best].path));
-            chain_end=cands[best].end;
-            cands[best].used=TRUE;
-            found=TRUE;
+    } else {
+        /* Chain by epoch: greedily find next file within 5-second gap */
+        int64_t chain_end=pri_end;
+        BOOL found=TRUE;
+        while(found && g_seq_count<SEQ_MAX-1){
+            found=FALSE;
+            int best=-1; int64_t best_gap=6; /* max 5s gap */
+            for(int i=0;i<ncands;i++){
+                if(cands[i].used) continue;
+                int64_t gap=cands[i].start-chain_end;
+                if(gap>=0 && gap<best_gap){ best_gap=gap; best=i; }
+            }
+            if(best>=0){
+                wcsncpy(g_seq_paths[g_seq_count],cands[best].path,MAX_PATH-1);
+                g_seq_count++;
+                const wchar_t *fn=wcsrchr(cands[best].path,L'\\');
+                SendDlgItemMessageW(hwnd,ID_SEQ_LIST,LB_ADDSTRING,0,(LPARAM)(fn?fn+1:cands[best].path));
+                chain_end=cands[best].end;
+                cands[best].used=TRUE;
+                found=TRUE;
+            }
         }
     }
     free(cands);
@@ -4616,9 +5956,30 @@ static void auto_detect_sequence(HWND hwnd)
             L"SDR Trim — Auto Sequence",MB_OK|MB_ICONINFORMATION);
     } else {
         EnableWindow(GetDlgItem(hwnd,ID_SEQ_REMOVE),TRUE);
-        wchar_t msg[128];
-        _snwprintf(msg,128,L"Added %d consecutive file(s) to the sequence.",g_seq_count);
-        MessageBoxW(hwnd,msg,L"SDR Trim — Auto Sequence",MB_OK|MB_ICONINFORMATION);
+        if(!g_seq_auto_no_msg){
+            wchar_t msg[160];
+            _snwprintf(msg,160,L"Added %d consecutive file(s) to the sequence.",g_seq_count);
+            /* TaskDialog with verification checkbox */
+            int btn=0; BOOL chk=FALSE;
+            TASKDIALOGCONFIG tc; memset(&tc,0,sizeof(tc));
+            tc.cbSize=sizeof(tc);
+            tc.hwndParent=hwnd;
+            tc.hInstance=g_hinst;
+            tc.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION;
+            tc.dwCommonButtons=TDCBF_OK_BUTTON;
+            tc.pszWindowTitle=L"SDR Trim — Auto Sequence";
+            tc.pszMainIcon=TD_INFORMATION_ICON;
+            tc.pszContent=msg;
+            tc.pszVerificationText=L"Don't show this message again";
+            tc.pfCallback=NULL;
+            if(FAILED(TaskDialogIndirect(&tc,&btn,NULL,&chk)))
+                MessageBoxW(hwnd,msg,L"SDR Trim — Auto Sequence",MB_OK|MB_ICONINFORMATION);
+            if(chk){
+                g_seq_auto_no_msg=TRUE;
+                wchar_t ip[MAX_PATH]; ini_path(ip,MAX_PATH);
+                WritePrivateProfileStringW(L"UI",L"SeqAutoNoMsg",L"1",ip);
+            }
+        }
         update_channel_controls();
         update_prediction();
     }
@@ -4629,6 +5990,7 @@ static void create_controls(HWND hwnd)
 {
     g_font      =CreateFontW(FH,0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
     g_font_bold =CreateFontW(FH,0,0,0,FW_SEMIBOLD,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+    g_font_small=CreateFontW(-10,0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
     g_font_mono =CreateFontW(FH,0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,FIXED_PITCH,L"Consolas");
     g_font_title=CreateFontW(-15,0,0,0,FW_LIGHT,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
 
@@ -4637,104 +5999,163 @@ static void create_controls(HWND hwnd)
     int M=12, y=g_header_h+8;
 
     /* ── Input ── */
-    { HWND hg=mk_group(hwnd,L"Input File",M,y,W-M*2,152); SetWindowLongW(hg,GWLP_ID,ID_INPUT_GROUP); }
+    { HWND hg=mk_group(hwnd,L"Input File",M,y,W-M*2,232); SetWindowLongW(hg,GWLP_ID,ID_INPUT_GROUP); }
     mk_edit(hwnd,ID_INPUT_EDIT,M+10,y+22,W-M*2-230,24,FALSE,FALSE);
-    mk_btn(hwnd,ID_BROWSE,   L"Browse...",W-M-218,y+22,72,24,BS_PUSHBUTTON);
-    mk_btn(hwnd,ID_SEQ_ADD,  L"+ Add",   W-M-140,y+22,62,24,BS_PUSHBUTTON);
-    mk_btn(hwnd,ID_SEQ_AUTO, L"Auto",    W-M-74, y+22,62,24,BS_PUSHBUTTON);
-    /* Recording info line */
+    mk_btn(hwnd,ID_BROWSE,   L"Browse...",W-M-218,y+22,72,24,BS_OWNERDRAW);
+    mk_btn(hwnd,ID_SEQ_ADD,  L"+ Add",   W-M-140,y+22,62,24,BS_OWNERDRAW);
+    mk_btn(hwnd,ID_SEQ_AUTO, L"Auto",    W-M-74, y+22,62,24,BS_OWNERDRAW);
+    /* blank line gap, then recording info + sample rate on same line */
     { HWND hi=CreateWindowExW(0,L"STATIC",L"Recording:  (no file loaded)",
         WS_CHILD|WS_VISIBLE|SS_LEFT,
-        M+10,y+50,W-M*2-200,20,hwnd,(HMENU)(UINT_PTR)ID_REC_INFO,g_hinst,NULL);
+        M+10,y+66,W-M*2-200,20,hwnd,(HMENU)(UINT_PTR)ID_REC_INFO,g_hinst,NULL);
       SendMessageW(hi,WM_SETFONT,(WPARAM)g_font,FALSE); }
-    { HWND hs=CreateWindowExW(0,L"STATIC",L"",
+    /* Version label — right-aligned */
+    { HWND hv=CreateWindowExW(0,L"STATIC",APP_VERSION L"  [Build " APP_BUILD L"]",
         WS_CHILD|WS_VISIBLE|SS_RIGHT,
-        W-M-246,y+50,240,20,hwnd,(HMENU)(UINT_PTR)ID_SR_INFO,g_hinst,NULL);
+        W-M-170,y+66,158,20,hwnd,(HMENU)(UINT_PTR)ID_VERSION_STATIC,g_hinst,NULL);
+      SendMessageW(hv,WM_SETFONT,(WPARAM)g_font,FALSE); }
+    { HWND hs=CreateWindowExW(0,L"STATIC",L"",
+        WS_CHILD|WS_VISIBLE|SS_LEFT,
+        M+10,y+84,300,20,hwnd,(HMENU)(UINT_PTR)ID_SR_INFO,g_hinst,NULL);
       SendMessageW(hs,WM_SETFONT,(WPARAM)g_font,FALSE); }
     /* Sequence listbox */
     { HWND hl=CreateWindowExW(0,L"LISTBOX",NULL,
         WS_CHILD|WS_VISIBLE|WS_VSCROLL|WS_BORDER|LBS_NOTIFY|LBS_NOINTEGRALHEIGHT,
-        M+10,y+72,W-M*2-86,120,hwnd,(HMENU)(UINT_PTR)ID_SEQ_LIST,g_hinst,NULL);
+        M+10,y+106,W-M*2-86,120,hwnd,(HMENU)(UINT_PTR)ID_SEQ_LIST,g_hinst,NULL);
       SendMessageW(hl,WM_SETFONT,(WPARAM)g_font_mono,FALSE); }
-    mk_btn(hwnd,ID_SEQ_REMOVE,L"Remove",W-M-72,y+72,68,22,BS_PUSHBUTTON);
+    mk_btn(hwnd,ID_SEQ_REMOVE,L"Remove",W-M-72,y+106,68,22,BS_OWNERDRAW);
     EnableWindow(GetDlgItem(hwnd,ID_SEQ_REMOVE),FALSE);
-    y+=212;
+    y+=234;
 
     /* ── Output Folder ── */
-    { HWND hg=mk_group(hwnd,L"Output Folder",M,y,W-M*2,50); SetWindowLongW(hg,GWLP_ID,ID_OUTFOLDER_GROUP); }
-    { HWND he=mk_edit(hwnd,ID_OUTFOLDER_EDIT,M+10,y+22,W-M*2-196,22,FALSE,FALSE);
+    { HWND hg=mk_group(hwnd,L"Output Folder",M,y,W-M*2,52); SetWindowLongW(hg,GWLP_ID,ID_OUTFOLDER_GROUP); }
+    { HWND he=mk_edit(hwnd,ID_OUTFOLDER_EDIT,M+10,y+24,W-M*2-196,22,FALSE,FALSE);
       SetWindowTextW(he,g_out_folder); }
-    mk_btn(hwnd,ID_OUTFOLDER_BROWSE,L"Browse...",W-M-184,y+22,72,22,BS_PUSHBUTTON);
-    mk_btn(hwnd,ID_OUTFOLDER_CLEAR, L"Same as input",W-M-108,y+22,106,22,BS_PUSHBUTTON);
-    y+=58;
+    mk_btn(hwnd,ID_OUTFOLDER_BROWSE,L"Browse...",W-M-181,y+24,72,22,BS_OWNERDRAW);
+    mk_btn(hwnd,ID_OUTFOLDER_CLEAR, L"Same as input",W-M-102,y+24,94,22,BS_OWNERDRAW);
+    y+=60;
 
-    /* ── Mode ── */
-    { HWND hg=mk_group(hwnd,L"Mode",M,y,W-M*2,54); SetWindowLongW(hg,GWLP_ID,ID_MODE_GROUP); }
-    mk_radio(hwnd,ID_MODE_FULL,L"Full file",M+10, y+26,84,20,TRUE);
-    mk_radio(hwnd,ID_MODE_TRIM,L"Trim",     M+102,y+26,58,20,FALSE);
-    mk_static(hwnd,L"Start:",M+170,y+28,42,16);
-    mk_edit(hwnd,ID_START_EDIT,M+214,y+24,68,24,FALSE,FALSE);
-    mk_static(hwnd,L"End:",M+290,y+28,34,16);
-    mk_edit(hwnd,ID_END_EDIT,M+328,y+24,68,24,FALSE,FALSE);
-    mk_static(hwnd,L"HHMM(SS)",M+400,y+28,90,16);
-    y+=63;
-
-    /* ── Channel ── */
-    { HWND hg=mk_group(hwnd,L"Channel",M,y,W-M*2,50); SetWindowLongW(hg,GWLP_ID,ID_CHAN_GROUP); }
-    mk_radio(hwnd,ID_CHAN_DUAL,L"Dual (both tuners)",M+10, y+26,148,20,TRUE);
-    mk_radio(hwnd,ID_CHAN_CH1, L"Tuner A",  M+174,y+26,100,20,FALSE);
-    mk_radio(hwnd,ID_CHAN_CH2, L"Tuner B",  M+318,y+26,100,20,FALSE);
-    y+=59;
+    /* ── Mode + Channel (side by side groupboxes) ── */
+    int half_w = (W - M*2 - 8) / 2;
+    { HWND hg=mk_group(hwnd,L"Mode",M,y,half_w,88); SetWindowLongW(hg,GWLP_ID,ID_MODE_GROUP); }
+    {
+        /* Centre controls in Mode panel: row2 width = 38+4+70+10+30+4+70+8+72 = 306 */
+        int row2_w = 306;
+        int tf_x = M + (half_w - row2_w) / 2;
+        /* Row 1: Full file / Trim centred */
+        int row1_w = 90 + 10 + 90;
+        int r1_x = M + (half_w - row1_w) / 2;
+        mk_radio(hwnd,ID_MODE_FULL,L"Full file",r1_x,      y+22,90,20,TRUE);
+        mk_radio(hwnd,ID_MODE_TRIM,L"Trim",     r1_x+100,  y+22,90,20,FALSE);
+        mk_static(hwnd,L"Start:",tf_x,          y+52,38,16);
+        mk_edit(hwnd,ID_START_EDIT,tf_x+42,     y+48,70,24,FALSE,FALSE);
+        mk_static(hwnd,L"End:",  tf_x+122,      y+52,30,16);
+        mk_edit(hwnd,ID_END_EDIT,tf_x+156,      y+48,70,24,FALSE,FALSE);
+        mk_static(hwnd,L"HHMM(SS)",tf_x+234,    y+52,72,16);
+    }
+    int cx = M + half_w + 8;
+    int cw2 = W - M - cx;
+    { HWND hg=mk_group(hwnd,L"Channel",cx,y,cw2,88); SetWindowLongW(hg,GWLP_ID,ID_CHAN_GROUP); }
+    {
+        int inner_cx = cx + cw2 / 2;
+        mk_radio(hwnd,ID_CHAN_DUAL,L"Dual (both tuners)",inner_cx-74, y+22,148,20,TRUE);
+        mk_radio(hwnd,ID_CHAN_CH1,L"Tuner A",inner_cx-74, y+50, 80,20,FALSE);
+        mk_radio(hwnd,ID_CHAN_CH2,L"Tuner B",inner_cx-74+88,y+50, 80,20,FALSE);
+    }
+    y+=96;
 
     /* ── DDC ── */
-    { HWND hg=mk_group(hwnd,L"DDC  (Digital Down-Conversion)",M,y,W-M*2,54); SetWindowLongW(hg,GWLP_ID,ID_DDC_GROUP); }
+    { HWND hg=mk_group(hwnd,L"DDC  (Digital Down-Conversion)",M,y,W-M*2,72); SetWindowLongW(hg,GWLP_ID,ID_DDC_GROUP); }
     { HWND hu=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|SS_LEFT,
         M+230,y+2,260,16,hwnd,(HMENU)(UINT_PTR)ID_DDC_UNAVAIL,g_hinst,NULL);
       SendMessageW(hu,WM_SETFONT,(WPARAM)g_font,FALSE); }
-    mk_check(hwnd,ID_DDC_CHECK,L"Enable",M+10,y+26,72,20);
-    mk_static(hwnd,L"Centre:",M+92, y+28,52,16);
-    mk_edit(hwnd,ID_DDC_CENTRE,M+146,y+24,68,24,FALSE,FALSE);
-    mk_static(hwnd,L"kHz",M+218,y+28,30,16);
-    mk_static(hwnd,L"Bandwidth:",M+258,y+28,76,16);
-    { HWND hd=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|WS_VISIBLE|SS_LEFT,
-        M+462,y+28,150,16,hwnd,(HMENU)(UINT_PTR)ID_DDC_DECIM,g_hinst,NULL);
-      SendMessageW(hd,WM_SETFONT,(WPARAM)g_font,FALSE); }
-    { HWND hbw=CreateWindowExW(0,L"COMBOBOX",NULL,
-        WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST|WS_VSCROLL,
-        M+336,y+24,120,200,hwnd,(HMENU)(UINT_PTR)ID_DDC_BW,
-        (HINSTANCE)GetWindowLongPtrW(hwnd,GWLP_HINSTANCE),NULL);
-      SetWindowPos(hbw,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE); }
-    y+=63;
-    { HWND hg=mk_group(hwnd,L"Output Format",M,y,W-M*2,94); SetWindowLongW(hg,GWLP_ID,ID_OUTFMT_GROUP); }
-    /* 5 columns across W=820 client: x=20,188,356,524,692; w=152 */
-    /* Row 1: Same as input | Linrad | SDRuno | Perseus | SDR# */
-    mk_radio(hwnd,ID_FMT_SAME,      L"Same as input", M+8,  y+22,152,20,TRUE);
-    mk_radio(hwnd,ID_FMT_LINRAD,    L"Linrad",         M+176,y+22,152,20,FALSE);
-    mk_radio(hwnd,ID_FMT_SDRUNO,    L"SDRuno",         M+344,y+22,152,20,FALSE);
-    mk_radio(hwnd,ID_FMT_PERSEUS,   L"Perseus",        M+512,y+22,152,20,FALSE);
-    mk_radio(hwnd,ID_FMT_SDRSHARP,  L"SDR#",           M+680,y+22,112,20,FALSE);
-    /* Row 2: (gap) | WavViewDX | SDR Connect | Jaguar */
-    mk_radio(hwnd,ID_FMT_WAVVIEWDX, L"WavViewDX",      M+176,y+48,152,20,FALSE);
-    mk_radio(hwnd,ID_FMT_SDRCONNECT,L"SDR Connect",    M+344,y+48,152,20,FALSE);
-    mk_radio(hwnd,ID_FMT_JAGUAR,    L"Jaguar",         M+512,y+48,152,20,FALSE);
-    /* Bit depth row — only visible for Perseus output */
-    { HWND hl=CreateWindowExW(0,L"STATIC",L"Bit depth:",WS_CHILD|SS_LEFT,
-        M+8,y+74,74,20,hwnd,(HMENU)(UINT_PTR)ID_BIT_LABEL,g_hinst,NULL);
+    /* Centre DDC controls: total content width ~594px */
+    { int pw = W-M*2;
+      int ddc_w = 72+10+52+68+6+30+10+76+120+6+150; /* =600 */
+      int dx = M + (pw - ddc_w) / 2;
+      mk_check(hwnd,ID_DDC_CHECK,L"Enable",dx,       y+28,72,20);
+      mk_static(hwnd,L"Centre:",dx+82,               y+30,52,16);
+      mk_edit(hwnd,ID_DDC_CENTRE,dx+136,              y+26,68,24,FALSE,FALSE);
+      mk_static(hwnd,L"kHz",dx+208,                  y+30,30,16);
+      mk_static(hwnd,L"Bandwidth:",dx+248,            y+30,76,16);
+      { HWND hbw=CreateWindowExW(0,L"COMBOBOX",NULL,
+          WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST|WS_VSCROLL,
+          dx+328,y+26,120,200,hwnd,(HMENU)(UINT_PTR)ID_DDC_BW,
+          (HINSTANCE)GetWindowLongPtrW(hwnd,GWLP_HINSTANCE),NULL);
+        SetWindowPos(hbw,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE); }
+      { HWND hd=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|WS_VISIBLE|SS_LEFT,
+          dx+454,y+30,150,16,hwnd,(HMENU)(UINT_PTR)ID_DDC_DECIM,g_hinst,NULL);
+        SendMessageW(hd,WM_SETFONT,(WPARAM)g_font,FALSE); }
+    }
+    y+=80;
+
+    /* ── Output Format ── */
+    { HWND hg=mk_group(hwnd,L"Output Format",M,y,W-M*2,148); SetWindowLongW(hg,GWLP_ID,ID_OUTFMT_GROUP); }
+    /* Row 1: Same as input | Linrad | SDRuno | Perseus | SDR# | SDR Console */
+    mk_radio(hwnd,ID_FMT_SAME,      L"Same as input", M+8,  y+30,136,20,TRUE);
+    mk_radio(hwnd,ID_FMT_LINRAD,    L"Linrad",         M+150,y+30,136,20,FALSE);
+    mk_radio(hwnd,ID_FMT_SDRUNO,    L"SDRuno",         M+292,y+30,136,20,FALSE);
+    mk_radio(hwnd,ID_FMT_PERSEUS,   L"Perseus",        M+434,y+30,136,20,FALSE);
+    mk_radio(hwnd,ID_FMT_SDRSHARP,  L"SDR#",           M+576,y+30,100,20,FALSE);
+    mk_radio(hwnd,ID_FMT_SDRCONSOLE,L"SDR Console",    M+682,y+30,110,20,FALSE);
+    /* Row 2: WavViewDX | SDR Connect | Jaguar | HDSDR */
+    mk_radio(hwnd,ID_FMT_WAVVIEWDX, L"WavViewDX",      M+150,y+56,136,20,FALSE);
+    mk_radio(hwnd,ID_FMT_SDRCONNECT,L"SDR Connect",    M+292,y+56,136,20,FALSE);
+    mk_radio(hwnd,ID_FMT_JAGUAR,    L"Jaguar",         M+434,y+56,136,20,FALSE);
+    mk_radio(hwnd,ID_FMT_WINRAD,    L"HDSDR / Winrad",  M+576,y+56,120,20,FALSE);
+
+    /* ── Sub-options zone — lower-right corner, all controls share same position ── */
+    /* Only the relevant set is shown for the active output format.                  */
+    { int sx=W-M-208, sy=y+104, sw=200;  /* right-anchored, 200px wide             */
+
+      /* Perseus: Bit depth label + 16/24-bit radios */
+      { HWND hl=CreateWindowExW(0,L"STATIC",L"Bit depth:",WS_CHILD|SS_LEFT,
+            sx,sy+2,70,16,hwnd,(HMENU)(UINT_PTR)ID_BIT_LABEL,g_hinst,NULL);
+        SendMessageW(hl,WM_SETFONT,(WPARAM)g_font,FALSE); }
+      mk_radio(hwnd,ID_OUT_16BIT,L"16-bit",sx+74,sy,60,20,TRUE);
+      mk_radio(hwnd,ID_OUT_24BIT,L"24-bit",sx+138,sy,60,20,FALSE);
+      ShowWindow(GetDlgItem(hwnd,ID_BIT_LABEL),SW_HIDE);
+      ShowWindow(GetDlgItem(hwnd,ID_OUT_16BIT),SW_HIDE);
+      ShowWindow(GetDlgItem(hwnd,ID_OUT_24BIT),SW_HIDE);
+
+      /* SDR Console: RF64 checkbox */
+      { HWND hc=CreateWindowExW(0,L"BUTTON",L"RF64 (single file)",
+            WS_CHILD|BS_AUTOCHECKBOX,
+            sx,sy,sw,20,hwnd,(HMENU)(UINT_PTR)ID_SDRCONSOLE_RF64,g_hinst,NULL);
+        SendMessageW(hc,WM_SETFONT,(WPARAM)g_font,FALSE);
+        SendMessageW(hc,BM_SETCHECK,BST_CHECKED,0);
+        SetWindowTheme(hc,L"",L"");
+        ShowWindow(hc,SW_HIDE); }
+
+      /* HDSDR: file-split mode dropdown (Raw removed) */
+      { HWND hcb=CreateWindowExW(0,L"COMBOBOX",NULL,
+            WS_CHILD|WS_VSCROLL|CBS_DROPDOWNLIST|CBS_OWNERDRAWFIXED|CBS_HASSTRINGS,
+            sx,sy,sw,120,hwnd,(HMENU)(UINT_PTR)ID_WINRAD_MODE,g_hinst,NULL);
+        SendMessageW(hcb,WM_SETFONT,(WPARAM)g_font,FALSE);
+        SendMessageW(hcb,CB_ADDSTRING,0,(LPARAM)L"Split at 2 GB");
+        SendMessageW(hcb,CB_ADDSTRING,0,(LPARAM)L"Split at 4 GB");
+        SendMessageW(hcb,CB_ADDSTRING,0,(LPARAM)L"RF64 [no split]");
+        SendMessageW(hcb,CB_SETCURSEL,2,0); /* always RF64 (split options removed) */
+        ShowWindow(hcb,SW_HIDE); }
+    }
+
+    /* Label row — same row as sub-options, left side only */
+    { HWND hl=CreateWindowExW(0,L"STATIC",L"Label:",WS_CHILD|WS_VISIBLE|SS_LEFT,
+        M+10,y+106,40,20,hwnd,(HMENU)(INT_PTR)ID_LABEL_STATIC,g_hinst,NULL);
       SendMessageW(hl,WM_SETFONT,(WPARAM)g_font,FALSE); }
-    ShowWindow(GetDlgItem(hwnd,ID_BIT_LABEL),SW_HIDE);
-    mk_radio(hwnd,ID_OUT_16BIT,L"16-bit",M+84, y+74,60,20,TRUE);
-    mk_radio(hwnd,ID_OUT_24BIT,L"24-bit",M+150,y+74,60,20,FALSE);
-    ShowWindow(GetDlgItem(hwnd,ID_OUT_16BIT),SW_HIDE);
-    ShowWindow(GetDlgItem(hwnd,ID_OUT_24BIT),SW_HIDE);
-    y+=103;
+    { HWND he=mk_edit(hwnd,ID_LABEL_EDIT,M+54,y+104,W-M-208-M-54-10,22,FALSE,FALSE);
+      SetWindowTextW(he,g_file_label); }
+
+    /* Estimated size — inside the Output Format panel, on the empty row above Label */
+    { HWND hs=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|WS_VISIBLE|SS_LEFT,
+        M+10,y+82,W-M-208-M-54-10,16,hwnd,(HMENU)(INT_PTR)ID_SIZE_STATIC,g_hinst,NULL);
+      SendMessageW(hs,WM_SETFONT,(WPARAM)g_font,FALSE); }
+    y+=157;
 
     /* ── Predicted output label ── */
     HWND hpred=mk_static(hwnd,L"Output: (select input file)",M+2,y,W-M*2-4,18);
     SetWindowLongW(hpred,GWLP_ID,ID_OUTFILE_STATIC);
-    y+=26;
-
-    /* ── Log ── */
-    /* log removed - floating window */
+    y+=24;
 
     /* ── Progress bar row ── */
     int prog_h=18, lbl_h=18;
@@ -4746,16 +6167,18 @@ static void create_controls(HWND hwnd)
         W-M-90,lbl_y,90,lbl_h,hwnd,(HMENU)(INT_PTR)ID_ETA_STATIC,g_hinst,NULL);
     SendMessageW(heta,WM_SETFONT,(WPARAM)g_font,FALSE);
     int bar_x=M+40, bar_w=W-M-94-bar_x;
-    CreateWindowExW(0,L"STATIC",L"",WS_CHILD|WS_VISIBLE|WS_BORDER|SS_OWNERDRAW,
+    /* Owner-drawn progress bar for custom gradient look */
+    CreateWindowExW(0,L"STATIC",NULL,
+        WS_CHILD|WS_VISIBLE|SS_OWNERDRAW,
         bar_x,y,bar_w,prog_h,hwnd,(HMENU)(INT_PTR)ID_PROGRESS,g_hinst,NULL);
     y+=prog_h+8;
 
     /* ── Buttons row — Run/Cancel/Clear + Batch controls ── */
-    mk_btn(hwnd,ID_ADD_BATCH,   L"Add to Batch", M,      y,96,28,BS_PUSHBUTTON);
-    mk_btn(hwnd,ID_SHOW_QUEUE,  L"Show Queue",   M+104,  y,90,28,BS_PUSHBUTTON);
-    mk_btn(hwnd,ID_CLEAR,  L"Show Log",  M+202,  y,78,28,BS_PUSHBUTTON);
-    mk_btn(hwnd,ID_RUN,    L"Run",       W-M-170,y,78,28,BS_OWNERDRAW);
-    mk_btn(hwnd,ID_CANCEL, L"Cancel",    W-M-84, y,78,28,BS_OWNERDRAW);
+    mk_btn(hwnd,ID_ADD_BATCH,  L"Add to Batch", M,      y,96,28,BS_OWNERDRAW);
+    mk_btn(hwnd,ID_SHOW_QUEUE, L"Show Queue",   M+104,  y,90,28,BS_OWNERDRAW);
+    mk_btn(hwnd,ID_CLEAR,      L"Show Log",     M+202,  y,78,28,BS_OWNERDRAW);
+    mk_btn(hwnd,ID_RUN,        L"Run",          W-M-170,y,78,28,BS_OWNERDRAW);
+    mk_btn(hwnd,ID_CANCEL,     L"Cancel",       W-M-84, y,78,28,BS_OWNERDRAW);
 
     /* ── Initial state ── */
     radio_check(hwnd,ID_MODE_FULL,ID_MODE_TRIM,ID_MODE_FULL);
@@ -4767,9 +6190,7 @@ static void create_controls(HWND hwnd)
     EnableWindow(GetDlgItem(hwnd,ID_DDC_BW),    FALSE);
     EnableWindow(GetDlgItem(hwnd,ID_CANCEL),    FALSE);
 
-    /* Header banner — created LAST so it has highest z-order */
-    CreateWindowExW(0,L"BUTTON",L"",WS_CHILD|WS_VISIBLE|BS_OWNERDRAW,
-        0,0,W,g_header_h,hwnd,(HMENU)(INT_PTR)ID_HEADER_PANEL,g_hinst,NULL);
+    /* No custom header banner — using standard window title bar */
 }
 
 /* ------------------------------------------------------------------ */
@@ -4808,6 +6229,7 @@ static void browse_file(void)
         g_seq_count=0;
         SendDlgItemMessageW(g_hwnd,ID_SEQ_LIST,LB_RESETCONTENT,0,0);
         EnableWindow(GetDlgItem(g_hwnd,ID_SEQ_REMOVE),FALSE);
+        if(g_run_failed){ g_run_failed=FALSE; InvalidateRect(GetDlgItem(g_hwnd,ID_RUN),NULL,FALSE); }
         update_channel_controls();
         update_format_controls();
         update_prediction();
@@ -4902,8 +6324,8 @@ static LRESULT CALLBACK batch_wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
 {
     switch(msg){
     case WM_CREATE:{
-        HWND hlv=CreateWindowExW(WS_EX_CLIENTEDGE,WC_LISTVIEWW,L"",
-            WS_CHILD|WS_VISIBLE|WS_TABSTOP|
+        HWND hlv=CreateWindowExW(0,WC_LISTVIEWW,L"",
+            WS_CHILD|WS_VISIBLE|WS_TABSTOP|WS_BORDER|
             LVS_REPORT|LVS_SINGLESEL|LVS_SHOWSELALWAYS|LVS_NOSORTHEADER,
             8,8,600,300,hwnd,(HMENU)(INT_PTR)ID_BATCH_LIST,g_hinst,NULL);
         SendMessageW(hlv,WM_SETFONT,(WPARAM)g_font,FALSE);
@@ -5097,8 +6519,8 @@ static void show_log_window(void)
             0,0,660,400,g_hwnd,NULL,g_hinst,NULL);
 
         /* Log edit */
-        HWND he=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",NULL,
-            WS_CHILD|WS_VISIBLE|WS_VSCROLL|ES_MULTILINE|ES_READONLY|ES_AUTOVSCROLL,
+        HWND he=CreateWindowExW(0,L"EDIT",NULL,
+            WS_CHILD|WS_VISIBLE|WS_VSCROLL|WS_BORDER|ES_MULTILINE|ES_READONLY|ES_AUTOVSCROLL,
             8,8,644,340,g_hwnd_log,(HMENU)(INT_PTR)ID_LOG_EDIT,g_hinst,NULL);
         SendMessageW(he,WM_SETFONT,(WPARAM)g_font_mono,FALSE);
         SendMessageW(he,EM_SETLIMITTEXT,2*1024*1024,0); /* 2 MB limit */
@@ -5168,8 +6590,6 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
 
     case WM_CREATE:
         g_hwnd=hwnd;
-        /* Warm stone — neutral, works with blue banner and green buttons */
-        g_hbr_bg=CreateSolidBrush(RGB(215,208,198));
         return 0;
 
 
@@ -5183,71 +6603,294 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
         }
         return 0;}
 
-    case WM_ERASEBKGND:{
-        HDC dc=(HDC)wp; RECT r; GetClientRect(hwnd,&r);
-        FillRect(dc,&r,g_hbr_bg);
-        return 1;}
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX:{
+        SetTextColor((HDC)wp, CLR_TEXT);
+        SetBkColor((HDC)wp, CLR_EDIT_BG);
+        return (LRESULT)g_hbr_edit;}
 
-    case WM_CTLCOLORSTATIC:{
-        /* Warn colours for special statics; all others paint on tinted bg */
-        if((HWND)lp==GetDlgItem(hwnd,ID_DDC_UNAVAIL)){
-            SetTextColor((HDC)wp,RGB(200,0,0));
-            SetBkColor((HDC)wp,RGB(215,208,198));
+    case WM_CTLCOLORBTN:{
+        HWND hctl=(HWND)lp;
+        int ctlid=(int)GetDlgCtrlID(hctl);
+        /* Groupboxes — blue label */
+        if(ctlid>=ID_SECTION_FIRST && ctlid<=ID_SECTION_LAST){
+            SetTextColor((HDC)wp, CLR_GROUP_LABEL);
+            SetBkColor((HDC)wp, CLR_BG);
+            SetBkMode((HDC)wp, OPAQUE);
             return (LRESULT)g_hbr_bg;
         }
-        if((HWND)lp==GetDlgItem(hwnd,ID_OUTFILE_STATIC)){
-            if(g_outfile_warn) SetTextColor((HDC)wp,RGB(180,100,0));
-            else               SetTextColor((HDC)wp,GetSysColor(COLOR_WINDOWTEXT));
-            SetBkColor((HDC)wp,RGB(215,208,198));
-            return (LRESULT)g_hbr_bg;
+        /* Radio buttons — bright accent when checked, dim when not */
+        DWORD style=GetWindowLongW(hctl,GWL_STYLE)&0xFF;
+        if(style==BS_AUTORADIOBUTTON){
+            BOOL checked=(SendMessageW(hctl,BM_GETCHECK,0,0)==BST_CHECKED);
+            SetTextColor((HDC)wp, checked ? CLR_TEXT_SEL : CLR_TEXT_DIM);
+            SetBkColor((HDC)wp, CLR_CARD);
+            SetBkMode((HDC)wp, OPAQUE);
+            return (LRESULT)g_hbr_card;
         }
-        SetBkColor((HDC)wp,RGB(215,208,198));
-        SetTextColor((HDC)wp,GetSysColor(COLOR_WINDOWTEXT));
+        /* Checkboxes on cards (RF64, DDC enable) */
+        if(style==BS_AUTOCHECKBOX){
+            SetTextColor((HDC)wp, CLR_TEXT);
+            SetBkColor((HDC)wp, CLR_CARD);
+            SetBkMode((HDC)wp, OPAQUE);
+            return (LRESULT)g_hbr_card;
+        }
+        /* Everything else */
+        SetTextColor((HDC)wp, CLR_TEXT);
+        SetBkColor((HDC)wp, CLR_BG);
+        SetBkMode((HDC)wp, OPAQUE);
         return (LRESULT)g_hbr_bg;}
 
-    case WM_CTLCOLORBTN:
-        /* Owner-draw buttons need a matching bg for edges */
-        SetBkColor((HDC)wp,RGB(215,208,198));
-        return (LRESULT)g_hbr_bg;
+    case WM_CTLCOLORSTATIC:{
+        HWND hctl=(HWND)lp;
+        SetBkMode((HDC)wp,TRANSPARENT);
+        /* DDC unavailable warning — on card */
+        if(hctl==GetDlgItem(hwnd,ID_DDC_UNAVAIL)){
+            SetTextColor((HDC)wp,RGB(220,80,80));
+            SetBkMode((HDC)wp,TRANSPARENT);
+            return (LRESULT)g_hbr_card;
+        }
+        /* Size estimate — green, on card */
+        if(hctl==GetDlgItem(hwnd,ID_SIZE_STATIC)){
+            SetTextColor((HDC)wp,RGB(80,210,120));
+            SetBkMode((HDC)wp,TRANSPARENT);
+            return (LRESULT)g_hbr_card;
+        }
+        /* Output prediction — amber when normal, orange-red when warn (below cards, on bg) */
+        if(hctl==GetDlgItem(hwnd,ID_OUTFILE_STATIC)){
+            SetTextColor((HDC)wp,g_outfile_warn?RGB(230,120,30):RGB(200,170,60));
+            SetBkMode((HDC)wp,TRANSPARENT);
+            return (LRESULT)g_hbr_bg;
+        }
+        /* Version label — teal, on card */
+        if(hctl==GetDlgItem(hwnd,ID_VERSION_STATIC)){
+            SetTextColor((HDC)wp,CLR_TEXT_INFO);
+            SetBkMode((HDC)wp,TRANSPARENT);
+            return (LRESULT)g_hbr_card;
+        }
+        /* Recording info — same green as the size estimate, on card */
+        if(hctl==GetDlgItem(hwnd,ID_REC_INFO)){
+            SetTextColor((HDC)wp,RGB(80,210,120));
+            SetBkMode((HDC)wp,TRANSPARENT);
+            return (LRESULT)g_hbr_card;
+        }
+        /* Sample rate info — same green as the size estimate, on card */
+        if(hctl==GetDlgItem(hwnd,ID_SR_INFO)){
+            SetTextColor((HDC)wp,RGB(80,210,120));
+            SetBkMode((HDC)wp,TRANSPARENT);
+            return (LRESULT)g_hbr_card;
+        }
+        /* Decimation label — teal, on card */
+        if(hctl==GetDlgItem(hwnd,ID_DDC_DECIM)){
+            SetTextColor((HDC)wp,CLR_TEXT_INFO);
+            SetBkMode((HDC)wp,TRANSPARENT);
+            return (LRESULT)g_hbr_card;
+        }
+        /* ETA static — amber, on card */
+        if(hctl==GetDlgItem(hwnd,ID_ETA_STATIC)){
+            SetTextColor((HDC)wp,RGB(220,170,50));
+            SetBkMode((HDC)wp,TRANSPARENT);
+            return (LRESULT)g_hbr_card;
+        }
+        /* PCT static — accent blue, on card */
+        if(hctl==GetDlgItem(hwnd,ID_PCT_STATIC)){
+            SetTextColor((HDC)wp,CLR_ACCENT_HOT);
+            SetBkMode((HDC)wp,TRANSPARENT);
+            return (LRESULT)g_hbr_card;
+        }
+        /* All other statics — primary text colour, opaque card background */
+        SetTextColor((HDC)wp,CLR_TEXT);
+        SetBkColor((HDC)wp,CLR_CARD);
+        SetBkMode((HDC)wp,OPAQUE);
+        return (LRESULT)g_hbr_card;}
 
     case WM_DRAWITEM:{
         DRAWITEMSTRUCT *di=(DRAWITEMSTRUCT*)lp;
-        if(di->CtlID==ID_RUN)     { draw_run_button(di);   return TRUE; }
-        if(di->CtlID==ID_CANCEL)  { draw_cancel_button(di);return TRUE; }
-        if(di->CtlID==ID_PROGRESS){ draw_progress_bar(di); return TRUE; }
 
-        if(di->CtlID==ID_HEADER_PANEL){
-            /* Blue banner */
-            HBRUSH hbanner=CreateSolidBrush(RGB(25,70,130));
-            FillRect(di->hDC,&di->rcItem,hbanner); DeleteObject(hbanner);
-            /* Darker bottom edge */
-            RECT lb={0,di->rcItem.bottom-2,di->rcItem.right,di->rcItem.bottom};
-            HBRUSH hlb=CreateSolidBrush(RGB(15,45,95));
-            FillRect(di->hDC,&lb,hlb); DeleteObject(hlb);
+        /* ── Run button — coloured, state-aware ── */
+        if(di->CtlID==ID_RUN){
+            BOOL en=(di->itemState&ODS_DISABLED)==0;
+            BOOL pressed=(di->itemState&ODS_SELECTED)!=0;
+            BOOL hot=(di->itemState&ODS_HOTLIGHT)!=0;
+            COLORREF bg,border;
+            if(!en){
+                bg=CLR_CANCEL_DIS_BG; border=RGB(60,64,74);
+            } else if(!g_running && g_run_failed){
+                bg=pressed?RGB(160,30,30):(hot?CLR_FAIL_HOT:CLR_FAIL_BG);
+                border=RGB(160,50,50);
+            } else if(g_running && !g_pause){
+                bg=pressed?RGB(170,90,0):(hot?CLR_PAUSE_HOT:CLR_PAUSE_BG);
+                border=RGB(180,120,20);
+            } else if(g_running && g_pause){
+                bg=pressed?RGB(0,90,185):(hot?CLR_RESUME_HOT:CLR_RESUME_BG);
+                border=RGB(40,110,200);
+            } else {
+                bg=pressed?RGB(0,120,70):(hot?CLR_RUN_HOT:CLR_RUN_BG);
+                border=RGB(0,140,90);
+            }
+            /* Fill */
+            HBRUSH hbr=CreateSolidBrush(bg);
+            RECT r=di->rcItem;
+            FillRect(di->hDC,&r,hbr); DeleteObject(hbr);
+            /* Rounded border */
+            HPEN hp=CreatePen(PS_SOLID,1,border);
+            HPEN op=(HPEN)SelectObject(di->hDC,hp);
+            HBRUSH ob=(HBRUSH)SelectObject(di->hDC,GetStockObject(NULL_BRUSH));
+            RoundRect(di->hDC,r.left,r.top,r.right-1,r.bottom-1,6,6);
+            SelectObject(di->hDC,op); SelectObject(di->hDC,ob); DeleteObject(hp);
+            /* Text */
             SetBkMode(di->hDC,TRANSPARENT);
-            /* Title — white, large font */
-            SetTextColor(di->hDC,RGB(255,255,255));
-            if(g_font_title) SelectObject(di->hDC,g_font_title);
-            RECT tr=di->rcItem; tr.left+=14;
-            DrawTextW(di->hDC,L"SDR Trim",-1,&tr,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
-            /* Measure title width to position version beside it */
-            SIZE sz={0};
-            GetTextExtentPoint32W(di->hDC,L"SDR Trim",8,&sz);
-            /* Version — normal font, light blue, vertically centred same as title */
-            if(g_font) SelectObject(di->hDC,g_font);
-            SetTextColor(di->hDC,RGB(160,210,240));
-            RECT vr=di->rcItem; vr.left+=14+sz.cx+10;
-            DrawTextW(di->hDC,L"v1.7.3",-1,&vr,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
-            /* github right-aligned, light blue */
-            RECT nr=di->rcItem; nr.right-=12;
-            DrawTextW(di->hDC,L"github.com/45south",-1,&nr,DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
+            SetTextColor(di->hDC,en?CLR_RUN_TEXT:CLR_CANCEL_DIS_TEXT);
+            if(g_font_bold) SelectObject(di->hDC,g_font_bold);
+            wchar_t txt[32]={0}; GetWindowTextW(di->hwndItem,txt,32);
+            DrawTextW(di->hDC,txt,-1,&di->rcItem,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
             return TRUE;
         }
 
-        if(di->CtlType==ODT_BUTTON){
-            draw_dark_button(di); return TRUE;
+        /* ── Cancel button — red, dim when disabled ── */
+        if(di->CtlID==ID_CANCEL){
+            BOOL en=(di->itemState&ODS_DISABLED)==0;
+            BOOL pressed=(di->itemState&ODS_SELECTED)!=0;
+            BOOL hot=(di->itemState&ODS_HOTLIGHT)!=0;
+            COLORREF bg = !en ? CLR_CANCEL_DIS_BG :
+                          pressed ? RGB(140,25,25) :
+                          hot     ? CLR_CANCEL_HOT : CLR_CANCEL_BG;
+            COLORREF border = !en ? RGB(50,54,64) : RGB(150,45,45);
+            HBRUSH hbr=CreateSolidBrush(bg);
+            RECT r=di->rcItem;
+            FillRect(di->hDC,&r,hbr); DeleteObject(hbr);
+            HPEN hp=CreatePen(PS_SOLID,1,border);
+            HPEN op=(HPEN)SelectObject(di->hDC,hp);
+            HBRUSH ob=(HBRUSH)SelectObject(di->hDC,GetStockObject(NULL_BRUSH));
+            RoundRect(di->hDC,r.left,r.top,r.right-1,r.bottom-1,6,6);
+            SelectObject(di->hDC,op); SelectObject(di->hDC,ob); DeleteObject(hp);
+            SetBkMode(di->hDC,TRANSPARENT);
+            SetTextColor(di->hDC,en?CLR_RUN_TEXT:CLR_CANCEL_DIS_TEXT);
+            if(g_font_bold) SelectObject(di->hDC,g_font_bold);
+            DrawTextW(di->hDC,L"Cancel",-1,&di->rcItem,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+            return TRUE;
+        }
+
+        /* ── Progress bar — custom gradient fill ── */
+        if(di->CtlID==ID_PROGRESS){
+            /* Draw into an off-screen bitmap, then copy in one step (no flicker) */
+            HDC hdc_scr=di->hDC;
+            RECT rs=di->rcItem;
+            HDC hmem=CreateCompatibleDC(hdc_scr);
+            HBITMAP hbm=CreateCompatibleBitmap(hdc_scr,rs.right-rs.left,rs.bottom-rs.top);
+            HBITMAP hbm_old=(HBITMAP)SelectObject(hmem,hbm);
+            di->hDC=hmem;
+            RECT r={0,0,rs.right-rs.left,rs.bottom-rs.top};
+            /* Background track */
+            HBRUSH hbg=CreateSolidBrush(CLR_PROG_BG);
+            FillRect(di->hDC,&r,hbg); DeleteObject(hbg);
+            /* Filled portion */
+            int W=r.right-r.left;
+            int filled=(int)((LONG)W * g_progress / 100);
+            if(filled>0){
+                /* Simple two-tone gradient: left=accent, right=lighter */
+                TRIVERTEX tv[2];
+                GRADIENT_RECT gr; gr.UpperLeft=0; gr.LowerRight=1;
+                tv[0].x=r.left; tv[0].y=r.top;
+                tv[0].Red  =GetRValue(CLR_ACCENT_DIM)<<8;
+                tv[0].Green=GetGValue(CLR_ACCENT_DIM)<<8;
+                tv[0].Blue =GetBValue(CLR_ACCENT_DIM)<<8;
+                tv[0].Alpha=0;
+                tv[1].x=r.left+filled; tv[1].y=r.bottom;
+                tv[1].Red  =GetRValue(CLR_ACCENT_HOT)<<8;
+                tv[1].Green=GetGValue(CLR_ACCENT_HOT)<<8;
+                tv[1].Blue =GetBValue(CLR_ACCENT_HOT)<<8;
+                tv[1].Alpha=0;
+                GradientFill(di->hDC,tv,2,&gr,1,GRADIENT_FILL_RECT_H);
+            }
+            /* Border */
+            HPEN hp=CreatePen(PS_SOLID,1,CLR_CARD_BORDER);
+            HPEN op=(HPEN)SelectObject(di->hDC,hp);
+            HBRUSH ob=(HBRUSH)SelectObject(di->hDC,GetStockObject(NULL_BRUSH));
+            Rectangle(di->hDC,r.left,r.top,r.right,r.bottom);
+            SelectObject(di->hDC,op); SelectObject(di->hDC,ob); DeleteObject(hp);
+            /* "COMPLETED" — white bold, centred, with a dark shadow for contrast on blue */
+            if(g_prog_completed && g_progress>=100){
+                static HFONT hf_done=NULL;
+                if(!hf_done){
+                    LOGFONTW lf; ZeroMemory(&lf,sizeof(lf));
+                    if(g_font) GetObjectW(g_font,sizeof(lf),&lf);
+                    else { lf.lfHeight=-12; wcscpy(lf.lfFaceName,L"Segoe UI"); }
+                    lf.lfWeight=FW_BOLD;
+                    hf_done=CreateFontIndirectW(&lf);
+                }
+                HFONT of=(HFONT)SelectObject(di->hDC,hf_done?hf_done:g_font);
+                SetBkMode(di->hDC,TRANSPARENT);
+                RECT tsh=r; OffsetRect(&tsh,1,1);
+                SetTextColor(di->hDC,RGB(0,0,0));
+                DrawTextW(di->hDC,L"COMPLETED",-1,&tsh,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+                SetTextColor(di->hDC,RGB(255,255,255));
+                DrawTextW(di->hDC,L"COMPLETED",-1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+                SelectObject(di->hDC,of);
+            }
+            BitBlt(hdc_scr,rs.left,rs.top,rs.right-rs.left,rs.bottom-rs.top,hmem,0,0,SRCCOPY);
+            SelectObject(hmem,hbm_old); DeleteObject(hbm); DeleteDC(hmem);
+            di->hDC=hdc_scr;
+            return TRUE;
+        }
+
+        /* HDSDR split mode combobox */
+        if(di->CtlID==ID_WINRAD_MODE){
+            if(di->itemID==(UINT)-1) break;
+            BOOL sel=(di->itemState&ODS_SELECTED)!=0;
+            COLORREF bg  = sel ? RGB(60,80,120) : CLR_EDIT_BG;
+            COLORREF fg  = sel ? RGB(255,255,255) : CLR_TEXT;
+            HBRUSH hbr=CreateSolidBrush(bg);
+            FillRect(di->hDC,&di->rcItem,hbr); DeleteObject(hbr);
+            wchar_t txt[64]=L"";
+            SendMessageW(di->hwndItem,CB_GETLBTEXT,di->itemID,(LPARAM)txt);
+            SetTextColor(di->hDC,fg);
+            SetBkMode(di->hDC,TRANSPARENT);
+            RECT tr=di->rcItem; tr.left+=4;
+            DrawTextW(di->hDC,txt,-1,&tr,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+            if(di->itemState&ODS_FOCUS) DrawFocusRect(di->hDC,&di->rcItem);
+            return TRUE;
+        }
+        /* Generic dark buttons (batch window Run Batch, and all other owner-drawn buttons) */
+        if(di->CtlType==ODT_BUTTON){ draw_dark_button(di); return TRUE; }
+        /* Owner-drawn static (progress bar) */
+        if(di->CtlType==ODT_STATIC && di->CtlID==ID_PROGRESS){
+            RECT r=di->rcItem;
+            HBRUSH hbg=CreateSolidBrush(CLR_PROG_BG);
+            FillRect(di->hDC,&r,hbg); DeleteObject(hbg);
+            int W2=r.right-r.left;
+            int filled=(int)((LONG)W2 * g_progress / 100);
+            if(filled>0){
+                TRIVERTEX tv[2];
+                GRADIENT_RECT gr; gr.UpperLeft=0; gr.LowerRight=1;
+                tv[0].x=r.left; tv[0].y=r.top;
+                tv[0].Red  =GetRValue(CLR_ACCENT_DIM)<<8;
+                tv[0].Green=GetGValue(CLR_ACCENT_DIM)<<8;
+                tv[0].Blue =GetBValue(CLR_ACCENT_DIM)<<8; tv[0].Alpha=0;
+                tv[1].x=r.left+filled; tv[1].y=r.bottom;
+                tv[1].Red  =GetRValue(CLR_ACCENT_HOT)<<8;
+                tv[1].Green=GetGValue(CLR_ACCENT_HOT)<<8;
+                tv[1].Blue =GetBValue(CLR_ACCENT_HOT)<<8; tv[1].Alpha=0;
+                GradientFill(di->hDC,tv,2,&gr,1,GRADIENT_FILL_RECT_H);
+            }
+            HPEN hp=CreatePen(PS_SOLID,1,CLR_CARD_BORDER);
+            HPEN op=(HPEN)SelectObject(di->hDC,hp);
+            HBRUSH ob=(HBRUSH)SelectObject(di->hDC,GetStockObject(NULL_BRUSH));
+            Rectangle(di->hDC,r.left,r.top,r.right,r.bottom);
+            SelectObject(di->hDC,op); SelectObject(di->hDC,ob); DeleteObject(hp);
+            return TRUE;
         }
         break;}
+
+    case WM_ERASEBKGND:{
+        HDC hdc=(HDC)wp; RECT rc; GetClientRect(hwnd,&rc);
+        FillRect(hdc,&rc,g_hbr_bg);
+        return 1;}
+
+    case WM_PAINT:{
+        PAINTSTRUCT ps; BeginPaint(hwnd,&ps);
+        EndPaint(hwnd,&ps);
+        return 0;}
 
     case WM_COMMAND:
         switch(LOWORD(wp)){
@@ -5269,6 +6912,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
 
         case ID_SEQ_AUTO:
             auto_detect_sequence(hwnd);
+            update_format_controls(); /* sequence count affects same-format availability */
             break;
 
         case ID_SEQ_ADD:{
@@ -5306,6 +6950,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
                 SendDlgItemMessageW(hwnd,ID_SEQ_LIST,LB_ADDSTRING,0,(LPARAM)fn);
                 EnableWindow(GetDlgItem(hwnd,ID_SEQ_REMOVE),TRUE);
                 update_channel_controls();
+                update_format_controls(); /* sequence count affects same-format availability */
                 update_prediction();
             }
             break;
@@ -5322,6 +6967,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
             if(g_seq_count==0)
                 EnableWindow(GetDlgItem(hwnd,ID_SEQ_REMOVE),FALSE);
             update_channel_controls();
+            update_format_controls(); /* sequence count affects same-format availability */
             update_prediction();
             break;
         }
@@ -5339,11 +6985,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
             update_channel_controls(); update_format_controls(); update_prediction(); break;
         case ID_FMT_SAME: case ID_FMT_LINRAD: case ID_FMT_WAVVIEWDX:
         case ID_FMT_SDRUNO: case ID_FMT_SDRCONNECT: case ID_FMT_SDRSHARP:
-        case ID_FMT_PERSEUS: case ID_FMT_JAGUAR:
+        case ID_FMT_PERSEUS: case ID_FMT_JAGUAR: case ID_FMT_SDRCONSOLE:
+        case ID_FMT_WINRAD:
             { static const int fmts[]={ID_FMT_SAME,ID_FMT_LINRAD,ID_FMT_WAVVIEWDX,
                            ID_FMT_SDRUNO,ID_FMT_SDRCONNECT,ID_FMT_SDRSHARP,
-                           ID_FMT_PERSEUS,ID_FMT_JAGUAR};
-              btn_check_group(hwnd,LOWORD(wp),fmts,8); }
+                           ID_FMT_PERSEUS,ID_FMT_JAGUAR,ID_FMT_SDRCONSOLE,ID_FMT_WINRAD};
+              btn_check_group(hwnd,LOWORD(wp),fmts,10); }
             update_format_controls();
             /* Set default bit depth AFTER update_format_controls so it isn't overridden */
             if(LOWORD(wp)==ID_FMT_PERSEUS){
@@ -5364,13 +7011,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
             { static const int g[]={ID_OUT_16BIT,ID_OUT_24BIT};
               btn_check_group(hwnd,LOWORD(wp),g,2); }
             update_prediction(); break;
-
         case ID_DDC_CHECK:{
             HWND hchk=GetDlgItem(hwnd,ID_DDC_CHECK);
-            BOOL en=(GetPropW(hchk,L"chk")==(HANDLE)0); /* toggle */
-            if(en) SetPropW(hchk,L"chk",(HANDLE)1);
-            else   RemovePropW(hchk,L"chk");
-            SendMessageW(hchk,BM_SETCHECK,en?BST_CHECKED:BST_UNCHECKED,0);
+            /* Read actual check state set by BS_AUTOCHECKBOX */
+            BOOL en=(SendMessageW(hchk,BM_GETCHECK,0,0)==BST_CHECKED);
             InvalidateRect(hchk,NULL,FALSE);
             EnableWindow(GetDlgItem(hwnd,ID_DDC_CENTRE),en);
             EnableWindow(GetDlgItem(hwnd,ID_DDC_BW),    en);
@@ -5382,6 +7026,17 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
             populate_bw_dropdown(hwnd, g_sample_rate, efmt);
         }
             update_format_controls(); update_prediction(); break;}
+        case ID_SDRCONSOLE_RF64:
+            g_sdrconsole_rf64 = (SendDlgItemMessageW(hwnd,ID_SDRCONSOLE_RF64,BM_GETCHECK,0,0)==BST_CHECKED);
+            update_prediction(); break;
+        case ID_WINRAD_MODE:
+            if(HIWORD(wp)==CBN_SELCHANGE) update_prediction();
+            break;
+        case ID_LABEL_EDIT:
+            if(HIWORD(wp)==EN_CHANGE){
+                GetWindowTextW(GetDlgItem(hwnd,ID_LABEL_EDIT),g_file_label,128);
+                update_prediction();
+            } break;
         case ID_OUTFOLDER_EDIT:
             if(HIWORD(wp)==EN_CHANGE){
                 wchar_t typed[MAX_PATH];
@@ -5411,6 +7066,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
                     SetWindowTextW(GetDlgItem(hwnd,ID_START_EDIT),L"");
                     SetWindowTextW(GetDlgItem(hwnd,ID_END_EDIT),  L"");
                     g_sample_rate=0; /* forces DDC dropdown repopulation */
+                    if(g_run_failed){ g_run_failed=FALSE; InvalidateRect(GetDlgItem(hwnd,ID_RUN),NULL,FALSE); }
                 }
                 update_channel_controls(); update_format_controls(); update_prediction();
                 /* Refresh folder hint if using default (same as input) */
@@ -5432,35 +7088,36 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
                 /* Job already running — this click toggles pause/resume */
                 g_pause = !g_pause;
                 log_append(g_pause ? L"Paused.\r\n" : L"Resumed.\r\n");
-                InvalidateRect(GetDlgItem(hwnd,ID_RUN),NULL,FALSE);
+                update_run_btn_label(hwnd);
                 break;
             }
             {
                 g_yes_to_all=FALSE;
+                /* Sync HDSDR split mode from combo before building cmdline */
+                g_winrad_mode=(int)SendMessageW(GetDlgItem(hwnd,ID_WINRAD_MODE),CB_GETCURSEL,0,0);
                 ThreadArgs *args=(ThreadArgs*)malloc(sizeof(ThreadArgs));
                 if(!args) break;
                 if(!build_cmdline(args->cmdline,MAX_CMDLINE)){ free(args); break; }
                 save_settings();
                 log_clear();
-                SendDlgItemMessageW(hwnd,ID_PROGRESS,0,0,0); /* trigger redraw at 0 */
-                g_progress=0; InvalidateRect(GetDlgItem(hwnd,ID_PROGRESS),NULL,FALSE);
+                g_progress=0;
+                InvalidateRect(GetDlgItem(hwnd,ID_PROGRESS),NULL,FALSE);
                 wchar_t hdr[MAX_CMDLINE+32]; _snwprintf(hdr,MAX_CMDLINE+32,L"> %s\r\n\r\n",args->cmdline);
                 log_append(hdr);
                 g_running=TRUE;
+                g_run_failed=FALSE;
                 g_batch_run=FALSE;
                 g_pause=FALSE;
-                InvalidateRect(GetDlgItem(hwnd,ID_RUN),NULL,FALSE);
+                update_run_btn_label(hwnd);
                 EnableWindow(GetDlgItem(hwnd,ID_CANCEL),TRUE);
-                InvalidateRect(GetDlgItem(hwnd,ID_CANCEL),NULL,FALSE);
                 SetWindowTextW(GetDlgItem(hwnd,ID_PCT_STATIC),L"");
                 SetWindowTextW(GetDlgItem(hwnd,ID_ETA_STATIC),L"");
                 g_thread=CreateThread(NULL,0,run_thread,args,0,NULL);
                 if(!g_thread){
                     g_running=FALSE;
                     g_pause=FALSE;
-                    InvalidateRect(GetDlgItem(hwnd,ID_RUN),NULL,FALSE);
+                    update_run_btn_label(hwnd);
                     EnableWindow(GetDlgItem(hwnd,ID_CANCEL),FALSE);
-                    InvalidateRect(GetDlgItem(hwnd,ID_CANCEL),NULL,FALSE);
                     free(args);
                 }
             }
@@ -5472,7 +7129,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
                 g_pause=FALSE;
                 g_batch_run=FALSE;
                 EnableWindow(GetDlgItem(hwnd,ID_CANCEL),FALSE);
-                InvalidateRect(GetDlgItem(hwnd,ID_CANCEL),NULL,FALSE);
+                /* Reset progress display to zero straight away */
+                g_progress=0;
+                g_prog_completed=FALSE;
+                SetWindowTextW(GetDlgItem(hwnd,ID_PCT_STATIC),L"0%");
+                SetWindowTextW(GetDlgItem(hwnd,ID_ETA_STATIC),L"");
+                InvalidateRect(GetDlgItem(hwnd,ID_PROGRESS),NULL,FALSE);
                 log_append(L"Cancelling — waiting for current operation to stop...\r\n");
                 /* Cooperative cancel only — never force-terminate the thread.
                  * TerminateThread can corrupt the CRT heap lock, causing the
@@ -5494,6 +7156,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
                     L"SDR Trim",MB_OK|MB_ICONWARNING); break;
             }
             {
+                g_winrad_mode=(int)SendMessageW(GetDlgItem(hwnd,ID_WINRAD_MODE),CB_GETCURSEL,0,0);
                 BatchJob *j=&g_jobs[g_job_count];
                 if(!build_cmdline(j->cmdline,MAX_CMDLINE)) break;
                 build_op_desc(j->op_desc,128);
@@ -5560,14 +7223,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
                        wcscmp(g_jobs[i].status,L"Cancelled")==0)
                         batch_list_set_status(i,L"Pending");
                 log_clear();
-                g_progress=0; InvalidateRect(GetDlgItem(hwnd,ID_PROGRESS),NULL,FALSE);
+                g_progress=0;
+                InvalidateRect(GetDlgItem(hwnd,ID_PROGRESS),NULL,FALSE);
                 g_running=TRUE;
                 g_batch_run=TRUE;
                 g_pause=FALSE;
-                InvalidateRect(GetDlgItem(hwnd,ID_RUN),NULL,FALSE);
+                update_run_btn_label(hwnd);
                 if(g_hwnd_batch) EnableWindow(GetDlgItem(g_hwnd_batch,ID_RUN_BATCH),FALSE);
                 EnableWindow(GetDlgItem(hwnd,ID_CANCEL),TRUE);
-                InvalidateRect(GetDlgItem(hwnd,ID_CANCEL),NULL,FALSE);
                 SetWindowTextW(GetDlgItem(hwnd,ID_PCT_STATIC),L"");
                 SetWindowTextW(GetDlgItem(hwnd,ID_ETA_STATIC),L"");
                 g_thread=CreateThread(NULL,0,batch_thread,NULL,0,NULL);
@@ -5609,31 +7272,47 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
         break;}
 
     case WM_UPDATEPROG:{
+        /* After Cancel, ignore late updates still queued from the stopping job */
+        if(g_cancel) return 0;
         int pct=(int)(WPARAM)wp;
+        if(g_prog_completed){ g_prog_completed=FALSE; InvalidateRect(GetDlgItem(hwnd,ID_PROGRESS),NULL,FALSE); }
         if(pct!=g_progress){
             g_progress=pct;
             InvalidateRect(GetDlgItem(hwnd,ID_PROGRESS),NULL,FALSE);
         }
+        /* Only touch the label when the text changes — updates arrive many times
+           a second and redrawing identical text each time caused the flicker */
         wchar_t ps[8]; _snwprintf(ps,8,L"%d%%",pct);
-        SetWindowTextW(GetDlgItem(hwnd,ID_PCT_STATIC),ps);
+        wchar_t cur[8]={0}; GetWindowTextW(GetDlgItem(hwnd,ID_PCT_STATIC),cur,8);
+        if(wcscmp(cur,ps)!=0)
+            SetWindowTextW(GetDlgItem(hwnd,ID_PCT_STATIC),ps);
         return 0;}
 
     case WM_UPDATEETA:
-        if(lp){ SetWindowTextW(GetDlgItem(hwnd,ID_ETA_STATIC),(wchar_t*)lp); free((void*)lp); }
+        if(lp){
+            if(!g_cancel){
+                wchar_t cur[32]={0}; GetWindowTextW(GetDlgItem(hwnd,ID_ETA_STATIC),cur,32);
+                if(wcscmp(cur,(wchar_t*)lp)!=0)
+                    SetWindowTextW(GetDlgItem(hwnd,ID_ETA_STATIC),(wchar_t*)lp);
+            }
+            free((void*)lp);
+        }
         return 0;
 
     case WM_APPENDLOG:
         if(wp==0&&lp){ log_append((wchar_t*)lp); free((void*)lp); }
         else if(wp==1){
             g_running=FALSE; g_pause=FALSE; g_hprocess=NULL;
+            DWORD ec=(DWORD)(ULONG_PTR)lp;
+            g_run_failed = (ec!=0 && ec!=2); /* 0=success, 2=cancelled */
+            if(g_run_failed) show_log_window(); /* open log automatically on failure */
             EnableWindow(GetDlgItem(hwnd,ID_CANCEL),FALSE);
             update_run_batch_button();
-            InvalidateRect(GetDlgItem(hwnd,ID_CANCEL),NULL,FALSE);
+            update_run_btn_label(hwnd);
             SetWindowTextW(GetDlgItem(hwnd,ID_ETA_STATIC),L"");
-            DWORD ec=(DWORD)(ULONG_PTR)lp;
             g_progress=(ec==0?100:0);
+            g_prog_completed=(ec==0);
             InvalidateRect(GetDlgItem(hwnd,ID_PROGRESS),NULL,FALSE);
-            InvalidateRect(hwnd,NULL,FALSE);
             if(g_thread){ CloseHandle(g_thread); g_thread=NULL; }
         }
         return 0;
@@ -5682,11 +7361,22 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
     case WM_BATCHDONE:
         g_running=FALSE; g_pause=FALSE; g_batch_run=FALSE; g_hprocess=NULL;
         EnableWindow(GetDlgItem(hwnd,ID_CANCEL),FALSE);
-        InvalidateRect(GetDlgItem(hwnd,ID_CANCEL),NULL,FALSE);
         update_run_batch_button();
+        update_run_btn_label(hwnd);
         SetWindowTextW(GetDlgItem(hwnd,ID_ETA_STATIC),L"");
+        if(g_cancel){
+            /* Cancelled batch — leave the bar empty */
+            g_progress=0;
+            g_prog_completed=FALSE;
+            SetWindowTextW(GetDlgItem(hwnd,ID_PCT_STATIC),L"0%");
+        } else {
+            /* Finished batch — keep the bar full and show COMPLETED */
+            g_progress=100;
+            g_prog_completed=TRUE;
+            SetWindowTextW(GetDlgItem(hwnd,ID_PCT_STATIC),L"100%");
+        }
+        InvalidateRect(GetDlgItem(hwnd,ID_PROGRESS),NULL,FALSE);
         log_append(L"Batch complete.\r\n");
-        InvalidateRect(hwnd,NULL,FALSE);
         if(g_thread){ CloseHandle(g_thread); g_thread=NULL; }
         return 0;
 
@@ -5695,9 +7385,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
         DragQueryFileW((HDROP)wp,0,path,MAX_PATH);
         SetWindowTextW(GetDlgItem(hwnd,ID_INPUT_EDIT),path);
         DragFinish((HDROP)wp);
+        if(g_run_failed){ g_run_failed=FALSE; InvalidateRect(GetDlgItem(hwnd,ID_RUN),NULL,FALSE); }
         update_channel_controls();
         update_format_controls();
-        populate_bw_dropdown(hwnd, g_sample_rate, g_fi_fmt);
+        { int efmt=g_fi_fmt; /* same rule as the DDC checkbox handler */
+          if(IsFmtChecked(hwnd,ID_FMT_PERSEUS)) efmt=4;
+          else if(IsFmtChecked(hwnd,ID_FMT_JAGUAR)) efmt=5;
+          else if(!IsFmtChecked(hwnd,ID_FMT_SAME)) efmt=-1;
+          populate_bw_dropdown(hwnd, g_sample_rate, efmt); }
         update_prediction();
         return 0;}
 
@@ -5724,10 +7419,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
           ini_wi(L"W",L"cy",wr.bottom-wr.top);
           ini_wi(L"W",L"x", wr.left);
           ini_wi(L"W",L"y", wr.top); }
-        if(g_hbr_bg)     DeleteObject(g_hbr_bg);
         if(g_font)       DeleteObject(g_font);
         if(g_font_bold)  DeleteObject(g_font_bold);
         if(g_font_mono)  DeleteObject(g_font_mono);
+        if(g_hbr_bg)     DeleteObject(g_hbr_bg);
+        if(g_hbr_card)   DeleteObject(g_hbr_card);
+        if(g_hbr_edit)   DeleteObject(g_hbr_edit);
         if(g_font_title) DeleteObject(g_font_title);
         PostQuitMessage(0);
         return 0;
@@ -5759,11 +7456,14 @@ int WINAPI wWinMain(HINSTANCE hi,HINSTANCE hp,LPWSTR lp,int ns)
                      GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
                      LR_DEFAULTCOLOR);
     wc.hCursor=LoadCursorW(NULL,IDC_ARROW);
-    wc.hbrBackground=NULL;  /* tinted bg painted in WM_ERASEBKGND */
+    g_hbr_bg   = CreateSolidBrush(CLR_BG);
+    g_hbr_card = CreateSolidBrush(CLR_CARD);
+    g_hbr_edit = CreateSolidBrush(CLR_EDIT_BG);
+    wc.hbrBackground = g_hbr_bg;
     wc.lpszClassName=L"SDRTrimGUI";
     RegisterClassExW(&wc);
 
-    int cw=820, ch=720;
+    int cw=820, ch=708;
     RECT rc={0,0,cw,ch};
     AdjustWindowRect(&rc,WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,FALSE);
     int ww=rc.right-rc.left, wh=rc.bottom-rc.top;
@@ -5772,6 +7472,7 @@ int WINAPI wWinMain(HINSTANCE hi,HINSTANCE hp,LPWSTR lp,int ns)
 
     /* Restore saved window size if available */
     wchar_t ini_p[MAX_PATH]; ini_path(ini_p,MAX_PATH);
+    g_seq_auto_no_msg=(BOOL)GetPrivateProfileIntW(L"UI",L"SeqAutoNoMsg",0,ini_p);
     int saved_cx=(int)GetPrivateProfileIntW(L"W",L"cx",0,ini_p);
     int saved_cy=(int)GetPrivateProfileIntW(L"W",L"cy",0,ini_p);
     int saved_x =(int)GetPrivateProfileIntW(L"W",L"x", -999999,ini_p);
@@ -5780,7 +7481,7 @@ int WINAPI wWinMain(HINSTANCE hi,HINSTANCE hp,LPWSTR lp,int ns)
     /* Cap height to screen height */
     { int sh=GetSystemMetrics(SM_CYSCREEN); if(wh>sh-40) wh=sh-40; }
     if(saved_x!=-999999&&saved_y!=-999999){ sx=saved_x; sy=saved_y; }
-    HWND hwnd=CreateWindowExW(WS_EX_ACCEPTFILES,L"SDRTrimGUI",L"SDR Trim",
+    HWND hwnd=CreateWindowExW(WS_EX_ACCEPTFILES,L"SDRTrimGUI",L"SDR Trim  " APP_VERSION L"  [Build " APP_BUILD L"]",
         WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
         sx,sy,ww,wh,NULL,NULL,hi,NULL);
     /* Explicitly set icons so title bar and taskbar both show them */
@@ -5800,7 +7501,10 @@ int WINAPI wWinMain(HINSTANCE hi,HINSTANCE hp,LPWSTR lp,int ns)
           SetWindowPos(hwnd,NULL,wr.left,ny,0,0,SWP_NOSIZE|SWP_NOZORDER);
       }
     }
-    ShowWindow(hwnd,ns); UpdateWindow(hwnd);
+    ShowWindow(hwnd,ns);
+    /* Force all subclassed controls to paint correctly on first show */
+    RedrawWindow(hwnd,NULL,NULL,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_UPDATENOW);
+    UpdateWindow(hwnd);
     MSG m;
     while(GetMessageW(&m,NULL,0,0)){ TranslateMessage(&m); DispatchMessageW(&m); }
     return (int)m.wParam;
