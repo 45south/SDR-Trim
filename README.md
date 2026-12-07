@@ -2,6 +2,9 @@
 
 **SDR Trim** is a Windows utility for converting, trimming and extracting frequencies from IQ recordings made with Software Defined Radio (SDR) hardware.
 
+<img width="847" height="786" alt="Screenshot" src="https://github.com/user-attachments/assets/ecba06a4-e48a-4e39-a8c6-33dc4cd9cd7b" />
+
+
 ## Features
 
 - **Format conversion** between SDRuno, SDR Connect, Perseus, Jaguar, SDR#, SDR Console and HDSDR/Winrad formats
